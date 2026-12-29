@@ -128,17 +128,11 @@ export const DEMO_RIVER_STATIONS: RiverStation[] = [
  * Never fails loudly; preserves clearly labelled DEMO stage heights if offline or blocked.
  */
 export async function fetchRiverStations(
-  simulateOffline = false,
-  isLiveMode = false
+  simulateOffline = false
 ): Promise<{
   stations: RiverStation[];
   liveEnriched: boolean;
 }> {
-  // Never show demo/fake stage data in live mode.
-  if (isLiveMode) {
-    return { stations: [], liveEnriched: false };
-  }
-
   if (simulateOffline || !navigator.onLine) {
     return { stations: DEMO_RIVER_STATIONS, liveEnriched: false };
   }

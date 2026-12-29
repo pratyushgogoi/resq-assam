@@ -131,7 +131,7 @@ export function App() {
     return SEED_INVENTORY;
   });
 
-  const [stations, setStations] = useState<RiverStation[]>(isSupabaseConfigured ? [] : DEMO_RIVER_STATIONS);
+  const [stations, setStations] = useState<RiverStation[]>(DEMO_RIVER_STATIONS);
   const [liveWaterEnriched, setLiveWaterEnriched] = useState(false);
   const [districtsGeoJson, setDistrictsGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
   const [roadGraph, setRoadGraph] = useState<RoadGraph | null>(null);
@@ -241,9 +241,9 @@ export function App() {
       .catch(() => {});
   }, []);
 
-  // Fetch river levels (never returns demo stage heights in live mode)
+  // Fetch river levels (always shown with prominent "DEMO DATA, NOT REAL" label; demo reports/SOS stay hidden in live mode)
   useEffect(() => {
-    void fetchRiverStations(simulateOffline, isSupabaseConfigured).then((res) => {
+    void fetchRiverStations(simulateOffline).then((res) => {
       setStations(res.stations);
       setLiveWaterEnriched(res.liveEnriched);
     });

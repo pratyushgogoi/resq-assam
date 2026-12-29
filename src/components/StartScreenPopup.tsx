@@ -11,7 +11,8 @@ import {
   Minus,
   Phone,
   Waves,
-  ArrowDown
+  ArrowDown,
+  ExternalLink
 } from 'lucide-react';
 import type { Language, RiverStation } from '../types';
 import { t } from '../lib/i18n';
@@ -153,87 +154,136 @@ export function StartScreenPopup({
           <div className="start-card">
             <div className="river-section-head">
               <h2>{t(lang, 'riverLevelsTitle')}</h2>
-              <span className="badge badge-outline-cyan">
-                {liveEnriched ? t(lang, 'liveFlow') : t(lang, 'demoData')}
+              <a
+                href="https://ffs.india-water.gov.in/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="cta-btn cta-primary"
+                style={{ minHeight: 40, padding: '6px 14px', fontSize: '0.82rem' }}
+              >
+                <ExternalLink size={15} aria-hidden="true" /> Check official CWC levels
+              </a>
+            </div>
+
+            {/* Large unambiguous banner required on the river levels section */}
+            <div
+              role="note"
+              style={{
+                margin: '6px 0 12px',
+                padding: '12px 14px',
+                borderRadius: 10,
+                background: '#FFFFFF',
+                color: '#000000',
+                border: '2.5px solid #00E5FF',
+                textAlign: 'center',
+                fontFamily: 'var(--font-display)',
+                fontSize: 'clamp(1rem, 3.8vw, 1.25rem)',
+                fontWeight: 800,
+                letterSpacing: '0.06em',
+                textTransform: 'uppercase'
+              }}
+            >
+              DEMO DATA, NOT REAL
+            </div>
+
+            <div className="wl-legend-row" aria-label="Water level status legend">
+              <span className="wl-badge wl-badge-danger">
+                <AlertOctagon size={12} aria-hidden="true" /> {t(lang, 'danger')}
+              </span>
+              <span className="wl-badge wl-badge-warning">
+                <AlertTriangle size={12} aria-hidden="true" /> {t(lang, 'warning')}
+              </span>
+              <span className="wl-badge wl-badge-safe">
+                <CheckCircle2 size={12} aria-hidden="true" /> {t(lang, 'safe')}
               </span>
             </div>
 
-            {stations.length === 0 ? (
-              <div className="callout callout-white" style={{ fontSize: '0.84rem' }}>
-                Official live river stage feed is not yet connected. Demo water levels are disabled in live mode.
-              </div>
-            ) : (
-              <>
-                <div className="wl-legend-row" aria-label="Water level status legend">
-                  <span className="wl-badge wl-badge-danger">
-                    <AlertOctagon size={12} aria-hidden="true" /> {t(lang, 'danger')}
-                  </span>
-                  <span className="wl-badge wl-badge-warning">
-                    <AlertTriangle size={12} aria-hidden="true" /> {t(lang, 'warning')}
-                  </span>
-                  <span className="wl-badge wl-badge-safe">
-                    <CheckCircle2 size={12} aria-hidden="true" /> {t(lang, 'safe')}
-                  </span>
-                </div>
-
-                <div className="river-grid">
-                  {stations.map((s) => {
-                    const status = getStationStatus(s);
-                    const pct = Math.min(
-                      100,
-                      Math.max(
-                        12,
-                        Math.round(
-                          ((s.currentLevelM - (s.warningLevelM - 2.5)) /
-                            (s.highestFloodM - (s.warningLevelM - 2.5))) *
-                            100
-                        )
-                      )
-                    );
-                    return (
-                      <div key={s.id} className={`river-card status-${status}`}>
-                        <div className="river-card-top">
-                          <div>
-                            <div className="river-name">{lang === 'as' ? s.riverAs : s.river}</div>
-                            <div className="river-station">{lang === 'as' ? s.stationAs : s.station}</div>
-                          </div>
-                          <span className={`wl-badge wl-badge-${status}`}>
-                            {status === 'danger' && <AlertOctagon size={12} aria-hidden="true" />}
-                            {status === 'warning' && <AlertTriangle size={12} aria-hidden="true" />}
-                            {status === 'safe' && <CheckCircle2 size={12} aria-hidden="true" />}
-                            {t(lang, status)}
-                          </span>
-                        </div>
-                        <div className="river-metrics">
-                          <div className="river-level-num">{s.currentLevelM.toFixed(2)} m</div>
-                          <div className="row-gap" style={{ fontSize: '0.75rem', fontWeight: 700 }}>
-                            {s.trend === 'rising' && <TrendingUp size={14} />}
-                            {s.trend === 'falling' && <TrendingDown size={14} />}
-                            {s.trend === 'steady' && <Minus size={14} />}
-                            <span>{t(lang, s.trend)}</span>
-                          </div>
-                        </div>
-                        <div style={{ fontSize: '0.72rem', opacity: 0.82 }}>
-                          DL: {s.dangerLevelM.toFixed(2)} m · WL: {s.warningLevelM.toFixed(2)} m
-                          {typeof s.dischargeCumecs === 'number' &&
-                            ` · ${s.dischargeCumecs.toLocaleString()} m³/s`}
-                          {s.source === 'demo' ? ' · DEMO' : ' · GloFAS'}
-                        </div>
-                        <div className="river-bar" aria-label={`Water level ${pct}% of highest flood`}>
-                          <div className="river-bar-fill" style={{ width: `${pct}%` }} />
-                        </div>
+            <div className="river-grid">
+              {stations.map((s) => {
+                const status = getStationStatus(s);
+                const pct = Math.min(
+                  100,
+                  Math.max(
+                    12,
+                    Math.round(
+                      ((s.currentLevelM - (s.warningLevelM - 2.5)) /
+                        (s.highestFloodM - (s.warningLevelM - 2.5))) *
+                        100
+                    )
+                  )
+                );
+                return (
+                  <div key={s.id} className={`river-card status-${status}`}>
+                    <div
+                      style={{
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        width: '100%',
+                        marginBottom: 8,
+                        padding: '4px 8px',
+                        borderRadius: 6,
+                        background: '#FFFFFF',
+                        color: '#000000',
+                        fontSize: '0.72rem',
+                        fontWeight: 900,
+                        letterSpacing: '0.06em',
+                        textTransform: 'uppercase'
+                      }}
+                    >
+                      DEMO DATA, NOT REAL
+                    </div>
+                    <div className="river-card-top">
+                      <div>
+                        <div className="river-name">{lang === 'as' ? s.riverAs : s.river}</div>
+                        <div className="river-station">{lang === 'as' ? s.stationAs : s.station}</div>
                       </div>
-                    );
-                  })}
-                </div>
+                      <span className={`wl-badge wl-badge-${status}`}>
+                        {status === 'danger' && <AlertOctagon size={12} aria-hidden="true" />}
+                        {status === 'warning' && <AlertTriangle size={12} aria-hidden="true" />}
+                        {status === 'safe' && <CheckCircle2 size={12} aria-hidden="true" />}
+                        {t(lang, status)}
+                      </span>
+                    </div>
+                    <div className="river-metrics">
+                      <div className="river-level-num">{s.currentLevelM.toFixed(2)} m</div>
+                      <div className="row-gap" style={{ fontSize: '0.75rem', fontWeight: 700 }}>
+                        {s.trend === 'rising' && <TrendingUp size={14} />}
+                        {s.trend === 'falling' && <TrendingDown size={14} />}
+                        {s.trend === 'steady' && <Minus size={14} />}
+                        <span>{t(lang, s.trend)}</span>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '0.72rem', opacity: 0.82 }}>
+                      DL: {s.dangerLevelM.toFixed(2)} m · WL: {s.warningLevelM.toFixed(2)} m
+                      {typeof s.dischargeCumecs === 'number' &&
+                        ` · ${s.dischargeCumecs.toLocaleString()} m³/s`}
+                      {s.source === 'demo' ? ' · DEMO' : ' · GloFAS'}
+                    </div>
+                    <div className="river-bar" aria-label={`Water level ${pct}% of highest flood`}>
+                      <div className="river-bar-fill" style={{ width: `${pct}%` }} />
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
 
-                <p style={{ margin: '12px 0 0', fontSize: '0.72rem', opacity: 0.78, lineHeight: 1.4 }}>
-                  {liveEnriched
-                    ? 'Discharge (m³/s) enriched via Open-Meteo GloFAS; river stage heights (m) are DEMO values alongside reference CWC danger marks.'
-                    : 'Offline / CWC public API unavailable — showing clearly labelled DEMO river levels with reference CWC danger marks.'}
-                </p>
-              </>
-            )}
+            <div className="row-between" style={{ marginTop: 14 }}>
+              <p style={{ margin: 0, fontSize: '0.72rem', opacity: 0.82, lineHeight: 1.4, flex: 1 }}>
+                {liveEnriched
+                  ? 'River stage heights (m) above are DEMO DATA, NOT REAL. Always verify against official Central Water Commission (CWC) levels.'
+                  : 'All river stage heights (m) above are DEMO DATA, NOT REAL. Always verify against official Central Water Commission (CWC) levels.'}
+              </p>
+              <a
+                href="https://ffs.india-water.gov.in/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="pill-btn pill-btn-cyan"
+                style={{ textDecoration: 'none' }}
+              >
+                <ExternalLink size={14} aria-hidden="true" /> Check official CWC levels
+              </a>
+            </div>
           </div>
         </section>
 
