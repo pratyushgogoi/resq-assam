@@ -82,43 +82,66 @@ export const SEVERITY_LABELS: Record<WaterSeverity, string> = {
 };
 
 /**
- * Merges a newly incoming non-SOS report into an existing nearby active report of the same type
- * (within radiusMeters, default 180m) so duplicates collapse cleanly into one pin.
- * SOS requests are NEVER auto-merged — every distress call stays separate for safety.
+ * Groups a newly incoming non-SOS report into an existing nearby active incident of the same type
+ * within BOTH radiusMeters (default 250m) AND timeWindowHours (default 6h).
+ * Tracks distinct users/devices in `independentReporterIds` — repeat submissions from the
+ * same user/device do NOT increment the independent count or confirmations!
+ * SOS requests are NEVER auto-merged — every distress call stays separate and shows immediately.
  */
 export function mergeOrAppendReport(
   existing: FloodReport[],
   incoming: FloodReport,
-  radiusMeters = 180
+  radiusMeters = 250,
+  timeWindowHours = 6
 ): { reports: FloodReport[]; mergedIntoId: string | null } {
-  // Exact ID deduplication (e.g. realtime echo of own insert) without merging distinct SOS requests
+  // Exact ID deduplication (e.g. realtime echo of own insert)
   if (existing.some((r) => r.id === incoming.id)) {
     return { reports: existing, mergedIntoId: null };
   }
 
+  const incomingReporterId = incoming.reporterId || `anon-${incoming.id}`;
+  const seededIncoming: FloodReport = {
+    ...incoming,
+    reporterId: incomingReporterId,
+    independentReporterIds:
+      incoming.independentReporterIds && incoming.independentReporterIds.length > 0
+        ? [...new Set(incoming.independentReporterIds)]
+        : [incomingReporterId]
+  };
+
   // Never auto-merge SOS requests
-  if (incoming.type === 'sos') {
-    return { reports: [incoming, ...existing], mergedIntoId: null };
+  if (seededIncoming.type === 'sos') {
+    return { reports: [seededIncoming, ...existing], mergedIntoId: null };
   }
 
+  const incomingMs = new Date(seededIncoming.createdAt).getTime();
   const matchIndex = existing.findIndex((r) => {
     if (r.status !== 'active') return false;
-    if (r.type !== incoming.type) return false;
-    const dist = haversineMeters(r.lat, r.lng, incoming.lat, incoming.lng);
-    return dist <= radiusMeters;
+    if (r.type !== seededIncoming.type) return false;
+    const dist = haversineMeters(r.lat, r.lng, seededIncoming.lat, seededIncoming.lng);
+    if (dist > radiusMeters) return false;
+    const diffHours = Math.abs(new Date(r.createdAt).getTime() - incomingMs) / 3600000;
+    return diffHours <= timeWindowHours;
   });
 
   if (matchIndex === -1) {
-    return { reports: [incoming, ...existing], mergedIntoId: null };
+    return { reports: [seededIncoming, ...existing], mergedIntoId: null };
   }
 
   const target = existing[matchIndex];
-  const mergedPeople = target.peopleCount ?? incoming.peopleCount;
+  const existingReporters = new Set<string>(target.independentReporterIds ?? []);
+  if (target.reporterId) existingReporters.add(target.reporterId);
+  const wasAlreadyReporter = existingReporters.has(incomingReporterId);
+  for (const id of seededIncoming.independentReporterIds ?? []) {
+    existingReporters.add(id);
+  }
+
+  const mergedPeople = target.peopleCount ?? seededIncoming.peopleCount;
 
   let mergedSeverity = target.waterSeverity;
-  if (incoming.type === 'water_level' && incoming.waterSeverity) {
-    if (!target.waterSeverity || SEVERITY_RANK[incoming.waterSeverity] >= SEVERITY_RANK[target.waterSeverity]) {
-      mergedSeverity = incoming.waterSeverity;
+  if (seededIncoming.type === 'water_level' && seededIncoming.waterSeverity) {
+    if (!target.waterSeverity || SEVERITY_RANK[seededIncoming.waterSeverity] >= SEVERITY_RANK[target.waterSeverity]) {
+      mergedSeverity = seededIncoming.waterSeverity;
     }
   }
 
@@ -126,15 +149,22 @@ export function mergeOrAppendReport(
     ...target,
     waterSeverity: mergedSeverity,
     peopleCount: mergedPeople,
-    confirmations: target.confirmations + 1,
+    // Count only DIFFERENT users/devices for independent corroboration
+    confirmations: wasAlreadyReporter ? target.confirmations : target.confirmations + 1,
+    independentReporterIds: [...existingReporters],
     duplicateCount: (target.duplicateCount || 0) + 1,
-    mergedIds: [...(target.mergedIds || []), incoming.id],
-    // Refresh timestamp slightly so confirmed reports stay fresh longer
-    createdAt: new Date().toISOString(),
-    expiresAt: new Date(Date.now() + 18 * 3600 * 1000).toISOString(),
-    note: incoming.note && !target.note.includes(incoming.note)
-      ? `${target.note} | ${incoming.note}`
-      : target.note
+    mergedIds: [...(target.mergedIds || []), seededIncoming.id],
+    photoDataUrl: target.photoDataUrl || seededIncoming.photoDataUrl,
+    photoCheck: target.photoCheck || seededIncoming.photoCheck,
+    // Keep incident fresh when a DIFFERENT user corroborates it
+    createdAt: wasAlreadyReporter ? target.createdAt : new Date().toISOString(),
+    expiresAt: wasAlreadyReporter
+      ? target.expiresAt
+      : new Date(Date.now() + 18 * 3600 * 1000).toISOString(),
+    note:
+      seededIncoming.note && !target.note.includes(seededIncoming.note)
+        ? `${target.note} | ${seededIncoming.note}`
+        : target.note
   };
 
   const next = [...existing];

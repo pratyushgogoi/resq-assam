@@ -8,6 +8,30 @@ export type WaterSeverity = 'ankle' | 'knee' | 'waist' | 'above_head';
 
 export type ReportSource = 'app' | 'sms' | 'offline_sync' | 'seed';
 
+export type VerificationStatus = 'unverified' | 'likely' | 'verified' | 'disputed' | 'expired';
+
+export type PhotoVerdict = 'consistent' | 'unclear' | 'inconsistent';
+
+export interface PhotoCheckResult {
+  verdict: PhotoVerdict;
+  reason: string;
+  checkedAt: string;
+  source: 'vision_api' | 'unavailable';
+}
+
+export interface RoadOpenCorrection {
+  reporterId: string;
+  createdAt: string;
+  note?: string;
+}
+
+export interface ResponderOverride {
+  status: VerificationStatus;
+  by: string;
+  at: string;
+  reason?: string;
+}
+
 export interface FloodReport {
   id: string;
   type: ReportType;
@@ -34,11 +58,19 @@ export interface FloodReport {
   verifiedBy?: string[];
   status: 'active' | 'resolved' | 'expired';
   reporterRole: UserRole;
+  reporterId?: string; // Authenticated user ID or persistent anonymous device ID
+  independentReporterIds?: string[]; // Distinct user/device IDs corroborating this incident
   synced?: boolean;
   urgencyScore?: number; // populated by Agent 2
   urgencyReason?: string;
   aiFlag?: 'verified' | 'duplicate_candidate' | 'needs_review';
   aiNote?: string;
+  // AI-assisted verification fields
+  photoCheck?: PhotoCheckResult;
+  verificationStatus?: VerificationStatus;
+  verificationReasons?: string[];
+  roadOpenReports?: RoadOpenCorrection[];
+  responderOverride?: ResponderOverride;
 }
 
 export interface RiverStation {

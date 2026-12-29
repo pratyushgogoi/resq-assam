@@ -23,8 +23,14 @@ function evaluateEdgeHazards(edge: RoadEdge, reports: FloodReport[]): EdgeEvalua
 
   for (const r of reports) {
     if (r.status !== 'active') continue;
-    if (getReportFreshness(r) === 'expired') continue;
     if (r.type !== 'blocked_road' && r.type !== 'water_level') continue;
+
+    // SAFETY RULE: Never reopen a blocked road on AI judgement or crowd "road is open" alone!
+    // Only a human responder override explicitly setting status to 'expired' can reopen a blocked road.
+    const humanReopened =
+      r.responderOverride?.status === 'expired';
+    if (r.type === 'blocked_road' && humanReopened) continue;
+    if (r.type === 'water_level' && getReportFreshness(r) === 'expired') continue;
 
     // Fast bounding check before segment projection
     const minDist = (() => {

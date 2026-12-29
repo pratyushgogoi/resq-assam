@@ -1,6 +1,7 @@
 import type { FloodReport, ResourceInventoryItem, RoadGraph } from '../types';
 import { computeReliefRoute, computeSosUrgencyScore } from './astar';
 import { haversineMeters } from './geoUtils';
+import { areSameIncident } from './verification';
 
 export interface McpToolDefinition {
   name: string;
@@ -127,6 +128,7 @@ export function executeMcpTool(
 
     case 'find_duplicate_reports': {
       const radius = typeof args.radiusMeters === 'number' ? args.radiusMeters : 250;
+      const timeWindowHours = typeof args.timeWindowHours === 'number' ? args.timeWindowHours : 6;
       // Never auto-merge or flag SOS requests as duplicates — every SOS stays separate.
       const active = ctx.reports.filter((r) => r.status === 'active' && r.type !== 'sos');
       const clusters: { primaryId: string; duplicateId: string; type: string; distanceM: number; district: string }[] = [];
@@ -134,22 +136,20 @@ export function executeMcpTool(
         for (let j = i + 1; j < active.length; j++) {
           const a = active[i];
           const b = active[j];
-          if (a.type !== b.type) continue;
+          if (!areSameIncident(a, b, radius, timeWindowHours)) continue;
           const dist = Math.round(haversineMeters(a.lat, a.lng, b.lat, b.lng));
-          if (dist <= radius) {
-            const primary = a.confirmations >= b.confirmations ? a : b;
-            const dup = primary.id === a.id ? b : a;
-            clusters.push({
-              primaryId: primary.id,
-              duplicateId: dup.id,
-              type: a.type,
-              distanceM: dist,
-              district: a.district
-            });
-          }
+          const primary = a.confirmations >= b.confirmations ? a : b;
+          const dup = primary.id === a.id ? b : a;
+          clusters.push({
+            primaryId: primary.id,
+            duplicateId: dup.id,
+            type: a.type,
+            distanceM: dist,
+            district: a.district
+          });
         }
       }
-      return { tool: name, radiusMeters: radius, duplicatePairs: clusters };
+      return { tool: name, radiusMeters: radius, timeWindowHours, duplicatePairs: clusters };
     }
 
     case 'rank_sos_reports': {

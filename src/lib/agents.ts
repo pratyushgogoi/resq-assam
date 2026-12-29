@@ -1,6 +1,8 @@
 import type { DispatchPlan, FloodReport, ResourceInventoryItem, RoadGraph } from '../types';
 import { computeReliefRoute } from './astar';
 import { executeMcpTool } from './mcpTools';
+import { withVerification } from './verification';
+import type { RiverStation } from '../types';
 
 export interface AgentLogEntry {
   agent: 'dedupe' | 'urgency' | 'dispatch';
@@ -10,18 +12,26 @@ export interface AgentLogEntry {
 }
 
 /**
- * Agent 1: Verify & Deduplicate crowd-sourced reports using MCP `list_reports` + `find_duplicate_reports`.
+ * Agent 1: Verify & Deduplicate crowd-sourced reports using MCP `list_reports` + `find_duplicate_reports`,
+ * reusing the shared verification engine (`withVerification`) for timestamps, photo check,
+ * independent reporter counts, "road is open" corrections, and non-demo official gauges.
  */
-export function runVerifyDedupeAgent(reports: FloodReport[], inventory: ResourceInventoryItem[], roadGraph: RoadGraph | null): {
+export function runVerifyDedupeAgent(
+  reports: FloodReport[],
+  inventory: ResourceInventoryItem[],
+  roadGraph: RoadGraph | null,
+  officialStations: RiverStation[] = []
+): {
   updatedReports: FloodReport[];
   duplicatePairs: { primaryId: string; duplicateId: string; type: string; distanceM: number; district: string }[];
   log: AgentLogEntry;
 } {
-  const dupRes = executeMcpTool('find_duplicate_reports', { radiusMeters: 260 }, { reports, inventory, roadGraph });
+  const dupRes = executeMcpTool('find_duplicate_reports', { radiusMeters: 250, timeWindowHours: 6 }, { reports, inventory, roadGraph });
   const pairs = (dupRes.duplicatePairs as { primaryId: string; duplicateId: string; type: string; distanceM: number; district: string }[]) || [];
   const dupIds = new Set(pairs.map((p) => p.duplicateId));
 
-  const updated = reports.map((r) => {
+  const updated = reports.map((raw) => {
+    const r = withVerification(raw, officialStations);
     if (dupIds.has(r.id)) {
       const pair = pairs.find((p) => p.duplicateId === r.id);
       return {
@@ -30,32 +40,33 @@ export function runVerifyDedupeAgent(reports: FloodReport[], inventory: Resource
         aiNote: `Near duplicate of ${pair?.primaryId} (${pair?.distanceM}m away). Suggest merge.`
       };
     }
-    if (r.disputes > r.confirmations && r.disputes >= 2) {
+    if (r.verificationStatus === 'disputed') {
       return {
         ...r,
         aiFlag: 'needs_review' as const,
-        aiNote: `More disputes (${r.disputes}) than confirmations (${r.confirmations}). Volunteer verification needed.`
+        aiNote: (r.verificationReasons ?? []).slice(0, 2).join(' ')
       };
     }
-    if (r.confirmations >= 3) {
+    if (r.verificationStatus === 'verified') {
       return {
         ...r,
         aiFlag: 'verified' as const,
-        aiNote: `Corroborated by ${r.confirmations} independent confirmations.`
+        aiNote: (r.verificationReasons ?? []).slice(0, 2).join(' ')
       };
     }
-    return { ...r, aiFlag: undefined, aiNote: undefined };
+    return { ...r, aiFlag: undefined, aiNote: r.verificationReasons?.[0] };
   });
 
-  const verifiedCount = updated.filter((r) => r.aiFlag === 'verified').length;
+  const verifiedCount = updated.filter((r) => r.verificationStatus === 'verified').length;
+  const disputedCount = updated.filter((r) => r.verificationStatus === 'disputed').length;
   return {
     updatedReports: updated,
     duplicatePairs: pairs,
     log: {
       agent: 'dedupe',
       timestamp: new Date().toISOString(),
-      toolCalls: ['list_reports', 'find_duplicate_reports(radiusMeters=260)'],
-      summary: `Flagged ${pairs.length} duplicate candidate(s) and verified ${verifiedCount} corroborated report(s).`
+      toolCalls: ['list_reports', 'find_duplicate_reports(radiusMeters=250, timeWindowHours=6)'],
+      summary: `Flagged ${pairs.length} duplicate(s), verified ${verifiedCount}, disputed ${disputedCount} (SOS never auto-merged).`
     }
   };
 }

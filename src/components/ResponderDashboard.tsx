@@ -20,12 +20,18 @@ import type {
   ResourceInventoryItem,
   RiverStation,
   RoadGraph,
-  UserRole
+  UserRole,
+  VerificationStatus
 } from '../types';
 import { t } from '../lib/i18n';
 import { computeSosUrgencyScore } from '../lib/astar';
 import { executeMcpTool, MCP_TOOLS } from '../lib/mcpTools';
 import { getStationStatus, getWaterSeverityStatus } from '../lib/waterLevels';
+import {
+  evaluateReportVerification,
+  getIndependentReporterCount,
+  VERIFICATION_LABELS
+} from '../lib/verification';
 import { isSupabaseConfigured, signInWithEmail, signOutSupabase, type UserProfile } from '../lib/supabase';
 import type { AgentLogEntry } from '../lib/agents';
 
@@ -49,10 +55,12 @@ interface ResponderDashboardProps {
   onApprovePlan: (planId: string) => void;
   onRejectPlan: (planId: string) => void;
   onAdjustInventory: (id: string, delta: number) => void;
+  onMarkRoadOpen: (id: string) => void;
+  onOverrideVerification: (id: string, status: VerificationStatus) => void;
   onFocusMap: (lat: number, lng: number, zoom?: number) => void;
 }
 
-type DashTab = 'sos' | 'inventory' | 'agents' | 'tools';
+type DashTab = 'sos' | 'verify' | 'inventory' | 'agents' | 'tools';
 
 export function ResponderDashboard({
   open,
@@ -74,6 +82,8 @@ export function ResponderDashboard({
   onApprovePlan,
   onRejectPlan,
   onAdjustInventory,
+  onMarkRoadOpen,
+  onOverrideVerification,
   onFocusMap
 }: ResponderDashboardProps) {
   const isResponder = role === 'responder';
@@ -272,6 +282,16 @@ export function ResponderDashboard({
             <button
               type="button"
               role="tab"
+              aria-selected={tab === 'verify'}
+              className={`tab-btn ${tab === 'verify' ? 'active' : ''}`}
+              onClick={() => setTab('verify')}
+            >
+              <CheckCircle2 size={15} style={{ verticalAlign: -2, marginRight: 4 }} />
+              Verify ({activeReports.length})
+            </button>
+            <button
+              type="button"
+              role="tab"
               aria-selected={tab === 'sos'}
               className={`tab-btn ${tab === 'sos' ? 'active' : ''}`}
               onClick={() => setTab('sos')}
@@ -300,6 +320,103 @@ export function ResponderDashboard({
               {t(lang, 'tabTools')} ({MCP_TOOLS.length})
             </button>
           </div>
+
+          {/* Tab: Verify Reports (status, reasons, photo check, road-open, responder override) */}
+          {tab === 'verify' && (
+            <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+              <div className="callout callout-white" style={{ fontSize: '0.8rem' }}>
+                <strong>Safety Rule:</strong> Blocked roads stay closed for A* routing even if marked{' '}
+                <code>Disputed</code> or <code>Road is Open</code> by crowd/AI. Only a human responder
+                overriding a blocked road to <strong>Expired</strong> reopens it.
+              </div>
+              {reports.map((r) => {
+                const verif = evaluateReportVerification(r);
+                const status = r.verificationStatus ?? verif.status;
+                const reasons = r.verificationReasons ?? verif.reasons;
+                const indep = getIndependentReporterCount(r);
+                return (
+                  <div key={r.id} className={`card ${status === 'disputed' ? 'card-highlight' : ''}`}>
+                    <div className="row-between">
+                      <strong>
+                        [{r.type.toUpperCase()}] {r.locationLabel || r.district}
+                      </strong>
+                      <div className="row-gap">
+                        {r.photoCheck && (
+                          <span className="badge badge-outline-cyan">
+                            Photo: {r.photoCheck.verdict}
+                          </span>
+                        )}
+                        <span
+                          className={`badge ${
+                            status === 'verified'
+                              ? 'badge-cyan'
+                              : status === 'likely'
+                                ? 'badge-outline-cyan'
+                                : status === 'disputed'
+                                  ? 'badge-white'
+                                  : 'badge-outline-white'
+                          }`}
+                        >
+                          {VERIFICATION_LABELS[status]}
+                        </span>
+                      </div>
+                    </div>
+                    <div style={{ fontSize: '0.8rem', opacity: 0.9 }}>
+                      {indep} independent user(s)/device(s) · {r.district} · ✓ {r.confirmations} · ✗{' '}
+                      {r.disputes}
+                    </div>
+                    <ul style={{ margin: 0, paddingLeft: 18, fontSize: '0.78rem', opacity: 0.88 }}>
+                      {reasons.map((rs, i) => (
+                        <li key={i}>{rs}</li>
+                      ))}
+                    </ul>
+                    <div className="row-between">
+                      <div className="row-gap">
+                        {r.type === 'blocked_road' && (
+                          <button
+                            type="button"
+                            className="pill-btn"
+                            onClick={() => onMarkRoadOpen(r.id)}
+                          >
+                            Mark Road as Open
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          className="pill-btn pill-btn-cyan"
+                          onClick={() => {
+                            onFocusMap(r.lat, r.lng, 15);
+                            onClose();
+                          }}
+                        >
+                          <MapPin size={14} /> Map
+                        </button>
+                      </div>
+                      {isResponder && (
+                        <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: '0.76rem' }}>
+                          <span>Override:</span>
+                          <select
+                            className="role-select"
+                            value={status}
+                            aria-label={`Override verification status for ${r.id}`}
+                            onChange={(e) =>
+                              onOverrideVerification(r.id, e.target.value as VerificationStatus)
+                            }
+                          >
+                            <option value="unverified">Unverified</option>
+                            <option value="likely">Likely</option>
+                            <option value="verified">Verified</option>
+                            <option value="disputed">Disputed</option>
+                            <option value="expired">Expired</option>
+                          </select>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
 
           {/* Tab: AI Agents */}
           {tab === 'agents' && (

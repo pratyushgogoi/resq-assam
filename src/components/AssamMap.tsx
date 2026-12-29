@@ -20,6 +20,11 @@ import { ASSAM_PLACES } from '../data/places';
 import { formatRelativeAge, getReportFreshness, SEVERITY_LABELS } from '../lib/geoUtils';
 import { normalizeDistrictName } from '../lib/districtUtils';
 import { getWaterSeverityStatus, type WaterStatus } from '../lib/waterLevels';
+import {
+  evaluateReportVerification,
+  getIndependentReporterCount,
+  VERIFICATION_LABELS
+} from '../lib/verification';
 
 interface AssamMapProps {
   lang: Language;
@@ -35,6 +40,7 @@ interface AssamMapProps {
   onCenterChange: (lat: number, lng: number) => void;
   onConfirmReport: (id: string) => void;
   onDisputeReport: (id: string) => void;
+  onMarkRoadOpen: (id: string) => void;
   onQuickReportAt: (lat: number, lng: number) => void;
   pickLocationMode?: boolean;
   onPickLocation?: (lat: number, lng: number) => void;
@@ -99,6 +105,7 @@ export function AssamMap({
   onCenterChange,
   onConfirmReport,
   onDisputeReport,
+  onMarkRoadOpen,
   onQuickReportAt,
   pickLocationMode = false,
   onPickLocation,
@@ -134,6 +141,7 @@ export function AssamMap({
   const handlersRef = useRef({
     onConfirmReport,
     onDisputeReport,
+    onMarkRoadOpen,
     onQuickReportAt,
     onSelectDistrict,
     pickLocationMode,
@@ -142,6 +150,7 @@ export function AssamMap({
   handlersRef.current = {
     onConfirmReport,
     onDisputeReport,
+    onMarkRoadOpen,
     onQuickReportAt,
     onSelectDistrict,
     pickLocationMode,
@@ -205,12 +214,14 @@ export function AssamMap({
     const win = window as unknown as Record<string, unknown>;
     win.__resqConfirm = (id: string) => handlersRef.current.onConfirmReport(id);
     win.__resqDispute = (id: string) => handlersRef.current.onDisputeReport(id);
+    win.__resqRoadOpen = (id: string) => handlersRef.current.onMarkRoadOpen(id);
 
     mapRef.current = map;
 
     return () => {
       delete win.__resqConfirm;
       delete win.__resqDispute;
+      delete win.__resqRoadOpen;
       map.remove();
       mapRef.current = null;
     };
@@ -476,9 +487,19 @@ export function AssamMap({
             : waterStatus === 'safe'
               ? 'color:#34C759;'
               : '';
-      const aiHtml = r.aiFlag
-        ? `<span class="badge badge-outline-cyan">AI: ${escapeHtml(r.aiFlag.replace('_', ' '))}</span>`
-        : '';
+      const verif = evaluateReportVerification(r);
+      const verifStatus = r.verificationStatus ?? verif.status;
+      const verifReasons = r.verificationReasons ?? verif.reasons;
+      const indepCount = getIndependentReporterCount(r);
+      const verifBadgeClass =
+        verifStatus === 'verified'
+          ? 'badge-cyan'
+          : verifStatus === 'likely'
+            ? 'badge-outline-cyan'
+            : verifStatus === 'disputed'
+              ? 'badge-white'
+              : 'badge-outline-white';
+
       const urgencyHtml =
         typeof r.urgencyScore === 'number'
           ? `<span class="badge badge-cyan">URG ${r.urgencyScore}/100</span>`
@@ -486,6 +507,17 @@ export function AssamMap({
       const agingHtml =
         freshness === 'aging'
           ? `<span class="badge badge-outline-white">${escapeHtml(t(lang, 'staleFade'))}</span>`
+          : '';
+      const photoVerdictHtml = r.photoCheck
+        ? `<span class="badge badge-outline-cyan">PHOTO: ${escapeHtml(r.photoCheck.verdict.toUpperCase())}</span>`
+        : '';
+      const reasonsHtml = verifReasons
+        .slice(0, 3)
+        .map((rs) => `<li>${escapeHtml(rs)}</li>`)
+        .join('');
+      const roadOpenBtnHtml =
+        r.type === 'blocked_road'
+          ? `<button type="button" style="width:100%;margin-top:6px;min-height:36px;border-radius:8px;border:1.5px solid #FFFFFF;background:#000000;color:#FFFFFF;font-size:12px;font-weight:800;cursor:pointer;" onclick="window.__resqRoadOpen && window.__resqRoadOpen('${escapeHtml(r.id)}')">Mark Road as Open</button>`
           : '';
 
       const popupHtml = `
@@ -495,21 +527,24 @@ export function AssamMap({
           )} — ${safeTitle}</h4>
           <div class="pin-popup-meta">
             ${waterBadgeHtml}
+            <span class="badge ${verifBadgeClass}">${escapeHtml(VERIFICATION_LABELS[verifStatus])}</span>
+            ${photoVerdictHtml}
             <span class="badge badge-outline-white">${escapeHtml(r.district)}</span>
             <span class="badge badge-outline-cyan">${escapeHtml(ageStr)}</span>
             <span class="badge badge-outline-white">${escapeHtml(r.source.toUpperCase())}</span>
             ${r.duplicateCount > 0 ? `<span class="badge badge-cyan">+${r.duplicateCount} ${escapeHtml(t(lang, 'mergedReports'))}</span>` : ''}
             ${urgencyHtml}
-            ${aiHtml}
             ${agingHtml}
           </div>
           ${photoHtml}
           <p>${safeNote}</p>
-          <p style="opacity:.78;font-size:11px;">GPS: ${r.lat.toFixed(4)}, ${r.lng.toFixed(4)} · ✓ ${r.confirmations} · ✗ ${r.disputes}</p>
+          <ul style="margin:5px 0 6px;padding-left:16px;font-size:11px;opacity:.88;line-height:1.35;">${reasonsHtml}</ul>
+          <p style="opacity:.78;font-size:11px;">GPS: ${r.lat.toFixed(4)}, ${r.lng.toFixed(4)} · ${indepCount} user(s) · ✓ ${r.confirmations} · ✗ ${r.disputes}</p>
           <div class="pin-popup-actions">
             <button type="button" onclick="window.__resqConfirm && window.__resqConfirm('${escapeHtml(r.id)}')">✓ ${escapeHtml(t(lang, 'confirm'))}</button>
             <button type="button" onclick="window.__resqDispute && window.__resqDispute('${escapeHtml(r.id)}')">✗ ${escapeHtml(t(lang, 'dispute'))}</button>
           </div>
+          ${roadOpenBtnHtml}
         </div>
       `;
 

@@ -24,12 +24,14 @@ import type {
   ResourceInventoryItem,
   RiverStation,
   RoadGraph,
-  UserRole
+  UserRole,
+  VerificationStatus
 } from './types';
 import { t } from './lib/i18n';
 import { DEMO_RIVER_STATIONS, fetchRiverStations } from './lib/waterLevels';
 import { SEED_INVENTORY, SEED_REPORTS } from './data/seedData';
 import { mergeOrAppendReport } from './lib/geoUtils';
+import { getOrCreateDeviceId, requestPhotoCheck, withVerification } from './lib/verification';
 import { computeReliefRoute, computeSosUrgencyScore } from './lib/astar';
 import {
   cacheData,
@@ -494,20 +496,30 @@ export function App() {
 
   // Submit new report (queue in IndexedDB if offline OR if live upload fails)
   const handleSubmitReport = async (incoming: FloodReport) => {
+    const reportWithReporter: FloodReport = {
+      ...incoming,
+      reporterId: authProfile?.id || getOrCreateDeviceId(),
+      independentReporterIds: [authProfile?.id || getOrCreateDeviceId()]
+    };
+
     if (isOffline) {
-      await enqueueOfflineReport(incoming);
+      await enqueueOfflineReport(withVerification(reportWithReporter, stations));
       const q = await getQueuedOfflineReports();
       setQueuedCount(q.length);
-      setReports((prev) => mergeOrAppendReport(prev, { ...incoming, synced: false }, 180).reports);
+      setReports(
+        (prev) =>
+          mergeOrAppendReport(prev, withVerification({ ...reportWithReporter, synced: false }, stations), 250, 6)
+            .reports
+      );
       showToast('Offline: Report queued in IndexedDB. Will sync on reconnect.');
       return;
     }
 
     if (isSupabaseConfigured) {
-      const uploadRes = await insertRemoteReport(incoming);
+      const uploadRes = await insertRemoteReport(reportWithReporter);
       if (!uploadRes.ok) {
         // Keep safely in IndexedDB queue for retry instead of losing data!
-        await enqueueOfflineReport(incoming);
+        await enqueueOfflineReport(withVerification(reportWithReporter, stations));
         const q = await getQueuedOfflineReports();
         setQueuedCount(q.length);
         setSyncError(`Upload failed: ${uploadRes.error ?? 'Unknown error'}`);
@@ -516,26 +528,40 @@ export function App() {
       }
     } else if (typeof BroadcastChannel !== 'undefined') {
       const ch = new BroadcastChannel('resq-assam-live');
-      ch.postMessage({ kind: 'new_report', report: incoming });
+      ch.postMessage({ kind: 'new_report', report: reportWithReporter });
       ch.close();
     }
 
+    // Show immediately (never wait on AI photo check — SOS always appears instantly!)
     let mergedId: string | null = null;
+    const verifiedImmediate = withVerification(reportWithReporter, stations);
     setReports((prev) => {
-      const res = mergeOrAppendReport(prev, incoming, 180);
+      const res = mergeOrAppendReport(prev, verifiedImmediate, 250, 6);
       mergedId = res.mergedIntoId;
       return res.reports;
     });
-    setFocusTarget({ lat: incoming.lat, lng: incoming.lng, zoom: 14, ts: Date.now() });
+    setFocusTarget({ lat: reportWithReporter.lat, lng: reportWithReporter.lng, zoom: 14, ts: Date.now() });
     showToast(
       mergedId
-        ? `Duplicate nearby detected — merged into existing pin (${mergedId}).`
-        : incoming.source === 'sms'
-          ? `SMS parsed! Dropped ${incoming.type.replace('_', ' ')} pin (${incoming.district}).`
-          : incoming.type === 'sos'
-            ? `SOS submitted separately (never auto-merged) in ${incoming.district}.`
-            : `Report pinned in ${incoming.district}!`
+        ? `Grouped into nearby incident (${mergedId}).`
+        : reportWithReporter.source === 'sms'
+          ? `SMS parsed! Dropped ${reportWithReporter.type.replace('_', ' ')} pin (${reportWithReporter.district}).`
+          : reportWithReporter.type === 'sos'
+            ? `SOS shown immediately (never auto-merged) in ${reportWithReporter.district}.`
+            : `Report pinned in ${reportWithReporter.district}!`
     );
+
+    // Non-blocking background photo check (AI failure or missing photo NEVER blocks report)
+    if (reportWithReporter.photoDataUrl) {
+      const targetId = mergedId ?? reportWithReporter.id;
+      void requestPhotoCheck(reportWithReporter).then((check) => {
+        setReports((prev) =>
+          prev.map((r) =>
+            r.id === targetId ? withVerification({ ...r, photoCheck: check }, stations) : r
+          )
+        );
+      });
+    }
   };
 
   const handleConfirm = (id: string) => {
@@ -591,9 +617,47 @@ export function App() {
     );
   };
 
+  const handleMarkRoadOpen = (id: string) => {
+    const reporterId = authProfile?.id || getOrCreateDeviceId();
+    setReports((prev) =>
+      prev.map((r) => {
+        if (r.id !== id || r.type !== 'blocked_road') return r;
+        const existingCorrections = r.roadOpenReports ?? [];
+        const alreadyReported = existingCorrections.some((c) => c.reporterId === reporterId);
+        const nextCorrections = alreadyReported
+          ? existingCorrections
+          : [...existingCorrections, { reporterId, createdAt: new Date().toISOString(), note: 'User marked road open' }];
+        return withVerification({ ...r, roadOpenReports: nextCorrections }, stations);
+      })
+    );
+    showToast('Marked "Road is Open" — report flagged Disputed. Routing stays blocked until responder confirms.');
+  };
+
+  const handleOverrideVerification = (id: string, nextStatus: VerificationStatus) => {
+    if (role !== 'responder') {
+      showToast('Only responders can override verification status.');
+      return;
+    }
+    const by = authProfile?.displayName || 'Responder';
+    setReports((prev) =>
+      prev.map((r) => {
+        if (r.id !== id) return r;
+        const override = {
+          status: nextStatus,
+          by,
+          at: new Date().toISOString(),
+          reason: `Manually set to ${nextStatus} by ${by}`
+        };
+        const updatedStatus = nextStatus === 'expired' ? 'expired' : 'active';
+        return withVerification({ ...r, status: updatedStatus, responderOverride: override }, stations);
+      })
+    );
+    showToast(`Responder override applied: ${nextStatus.toUpperCase()}.`);
+  };
+
   // AI Agent Handlers
   const handleRunAgent1 = () => {
-    const res = runVerifyDedupeAgent(reports, inventory, roadGraph);
+    const res = runVerifyDedupeAgent(reports, inventory, roadGraph, stations);
     setReports(res.updatedReports);
     setAgentLogs((prev) => [res.log, ...prev]);
     showToast(res.log.summary);
@@ -880,6 +944,7 @@ export function App() {
         onCenterChange={(lat, lng) => setMapCenter({ lat, lng })}
         onConfirmReport={handleConfirm}
         onDisputeReport={handleDispute}
+        onMarkRoadOpen={handleMarkRoadOpen}
         onQuickReportAt={(lat, lng) => openReportModal('water_level', lat, lng, true)}
         pickLocationMode={pickLocationMode}
         onPickLocation={(lat, lng) => {
@@ -1027,6 +1092,8 @@ export function App() {
         onApprovePlan={handleApprovePlan}
         onRejectPlan={handleRejectPlan}
         onAdjustInventory={handleAdjustInventory}
+        onMarkRoadOpen={handleMarkRoadOpen}
+        onOverrideVerification={handleOverrideVerification}
         onFocusMap={(lat, lng, zoom = 14) => setFocusTarget({ lat, lng, zoom, ts: Date.now() })}
       />
 
