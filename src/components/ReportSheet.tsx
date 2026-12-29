@@ -1,4 +1,4 @@
-import { useState, type ChangeEvent } from 'react';
+import { useCallback, useEffect, useState, type ChangeEvent } from 'react';
 import {
   X,
   Waves,
@@ -15,9 +15,9 @@ import {
 } from 'lucide-react';
 import type { FloodReport, Language, ReportType, UserRole, WaterSeverity } from '../types';
 import { t } from '../lib/i18n';
-import { buildSmsUri, encodeSmsCode } from '../lib/smsProtocol';
+import { buildSmsUri, encodeSmsCode, isSmsGatewayConfigured } from '../lib/smsProtocol';
 import { getWaterSeverityStatus } from '../lib/waterLevels';
-import { findDistrictByLatLng, normalizeDistrictName } from '../lib/districtUtils';
+import { findDistrictByLatLng } from '../lib/districtUtils';
 import { isSupabaseConfigured, uploadReportPhoto } from '../lib/supabase';
 import { DistrictPicker } from './DistrictPicker';
 
@@ -26,12 +26,13 @@ interface ReportSheetProps {
   lang: Language;
   role: UserRole;
   defaultType: ReportType;
-  defaultLat: number;
-  defaultLng: number;
-  defaultDistrict: string;
+  defaultLat: number | null;
+  defaultLng: number | null;
+  locationPickedFromMap?: boolean;
   districtsGeoJson: GeoJSON.FeatureCollection | null;
   isOffline: boolean;
   onClose: () => void;
+  onRequestMapPick: (currentType: ReportType) => void;
   onSubmit: (report: FloodReport) => void;
   onOpenSmsSim: (prefill: string) => void;
 }
@@ -43,10 +44,11 @@ export function ReportSheet({
   defaultType,
   defaultLat,
   defaultLng,
-  defaultDistrict,
+  locationPickedFromMap = false,
   districtsGeoJson,
   isOffline,
   onClose,
+  onRequestMapPick,
   onSubmit,
   onOpenSmsSim
 }: ReportSheetProps) {
@@ -54,9 +56,24 @@ export function ReportSheet({
   const [waterSeverity, setWaterSeverity] = useState<WaterSeverity>('waist');
   const [roadBlockedLevel, setRoadBlockedLevel] = useState<'partial' | 'full'>('full');
   const [peopleCount, setPeopleCount] = useState<number>(4);
-  const [lat, setLat] = useState<number>(defaultLat);
-  const [lng, setLng] = useState<number>(defaultLng);
-  const [district, setDistrict] = useState<string>(normalizeDistrictName(defaultDistrict || 'Dibrugarh'));
+
+  // Never pre-populate default coords for SOS — require GPS or explicit map pick.
+  const [lat, setLat] = useState<number | null>(
+    defaultType === 'sos' && !locationPickedFromMap ? null : defaultLat
+  );
+  const [lng, setLng] = useState<number | null>(
+    defaultType === 'sos' && !locationPickedFromMap ? null : defaultLng
+  );
+  const [locationConfirmed, setLocationConfirmed] = useState<boolean>(
+    locationPickedFromMap || (defaultType !== 'sos' && defaultLat !== null && defaultLng !== null)
+  );
+  const [district, setDistrict] = useState<string>(() => {
+    if (defaultLat !== null && defaultLng !== null && (defaultType !== 'sos' || locationPickedFromMap)) {
+      return findDistrictByLatLng(districtsGeoJson, defaultLat, defaultLng) ?? 'Unknown';
+    }
+    return 'Unknown';
+  });
+
   const [locationLabel, setLocationLabel] = useState<string>('');
   const [note, setNote] = useState<string>('');
   const [phoneNumber, setPhoneNumber] = useState<string>('');
@@ -65,20 +82,80 @@ export function ReportSheet({
   const [photoFile, setPhotoFile] = useState<File | null>(null);
   const [photoDataUrl, setPhotoDataUrl] = useState<string | undefined>(undefined);
   const [uploading, setUploading] = useState(false);
-  const [gpsStatus, setGpsStatus] = useState<string>('');
+  const [gpsStatus, setGpsStatus] = useState<string>(
+    locationPickedFromMap ? 'Pin chosen on map' : ''
+  );
+  const [gpsLoading, setGpsLoading] = useState(false);
+  const [locError, setLocError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+
+  const requestGps = useCallback(() => {
+    if (!navigator.geolocation) {
+      setGpsStatus('GPS unavailable — tap "Pick on Map".');
+      setLocError('GPS is unavailable on this device. Tap "Pick on Map" to choose your location.');
+      return;
+    }
+    setGpsLoading(true);
+    setLocError(null);
+    setGpsStatus('Requesting GPS...');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setGpsLoading(false);
+        const nextLat = Number(pos.coords.latitude.toFixed(5));
+        const nextLng = Number(pos.coords.longitude.toFixed(5));
+        const detected = findDistrictByLatLng(districtsGeoJson, nextLat, nextLng) ?? 'Unknown';
+        setLat(nextLat);
+        setLng(nextLng);
+        setDistrict(detected);
+        setLocationConfirmed(true);
+        setLocError(null);
+        setGpsStatus(`GPS locked · ${detected}`);
+      },
+      () => {
+        setGpsLoading(false);
+        setGpsStatus('GPS denied/unavailable');
+        setLocError('GPS permission denied or unavailable. Tap "Pick on Map" to set your exact pin.');
+      },
+      { enableHighAccuracy: true, timeout: 9000 }
+    );
+  }, [districtsGeoJson]);
+
+  // Automatically request GPS when opening SOS without a chosen map pin
+  useEffect(() => {
+    if (!open) return;
+    if (defaultType === 'sos' && !locationPickedFromMap) {
+      requestGps();
+    }
+  }, [open, defaultType, locationPickedFromMap, requestGps]);
 
   if (!open) return null;
 
-  const smsCode = encodeSmsCode({
-    type,
-    waterSeverity,
-    roadBlockedLevel,
-    peopleCount,
-    lat,
-    lng,
-    note
-  });
+  const hasValidCoords = lat !== null && lng !== null && Number.isFinite(lat) && Number.isFinite(lng);
+  const canSubmit = type === 'sos' ? locationConfirmed && hasValidCoords : hasValidCoords;
+
+  const smsCode =
+    hasValidCoords && isSmsGatewayConfigured
+      ? encodeSmsCode({
+          type,
+          waterSeverity,
+          roadBlockedLevel,
+          peopleCount,
+          lat,
+          lng,
+          note
+        })
+      : '';
+
+  const handleTypeChange = (nextType: ReportType) => {
+    setType(nextType);
+    if (nextType === 'sos' && !locationPickedFromMap && !gpsStatus.startsWith('GPS locked')) {
+      setLat(null);
+      setLng(null);
+      setDistrict('Unknown');
+      setLocationConfirmed(false);
+      requestGps();
+    }
+  };
 
   const handlePhoto = (e: ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -93,31 +170,8 @@ export function ReportSheet({
     reader.readAsDataURL(file);
   };
 
-  const handleUseGps = () => {
-    if (!navigator.geolocation) {
-      setGpsStatus('GPS unavailable');
-      return;
-    }
-    setGpsStatus('Fetching GPS...');
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        const nextLat = Number(pos.coords.latitude.toFixed(5));
-        const nextLng = Number(pos.coords.longitude.toFixed(5));
-        setLat(nextLat);
-        setLng(nextLng);
-        const detected = findDistrictByLatLng(districtsGeoJson, nextLat, nextLng);
-        if (detected) {
-          setDistrict(detected);
-          setGpsStatus(`GPS locked · ${detected}`);
-        } else {
-          setGpsStatus('GPS locked');
-        }
-      },
-      () => setGpsStatus('GPS denied — using selected map coords')
-    );
-  };
-
   const handleCopySms = async () => {
+    if (!smsCode) return;
     try {
       await navigator.clipboard.writeText(smsCode);
       setCopied(true);
@@ -128,6 +182,11 @@ export function ReportSheet({
   };
 
   const handleSubmit = async () => {
+    if (!canSubmit || lat === null || lng === null) {
+      setLocError('Location is required. Allow GPS or tap "Pick on Map" before submitting.');
+      return;
+    }
+
     const now = new Date();
     const reportId = `${type === 'sos' ? 'sos' : 'rep'}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
     let photoPath: string | undefined;
@@ -142,6 +201,8 @@ export function ReportSheet({
         finalPhotoUrl = uploaded.publicUrl;
       }
     }
+
+    const resolvedDistrict = district || findDistrictByLatLng(districtsGeoJson, lat, lng) || 'Unknown';
 
     const report: FloodReport = {
       id: reportId,
@@ -163,8 +224,8 @@ export function ReportSheet({
               : `Safe zone open (capacity ${peopleCount})`),
       lat,
       lng,
-      district: district || 'Dibrugarh',
-      locationLabel: locationLabel.trim() || `${district || 'Dibrugarh'} (${lat.toFixed(3)}, ${lng.toFixed(3)})`,
+      district: resolvedDistrict,
+      locationLabel: locationLabel.trim() || `${resolvedDistrict} (${lat.toFixed(3)}, ${lng.toFixed(3)})`,
       photoPath,
       photoDataUrl: finalPhotoUrl,
       createdAt: now.toISOString(),
@@ -201,28 +262,28 @@ export function ReportSheet({
               <button
                 type="button"
                 className={`choice-btn ${type === 'water_level' ? 'selected' : ''}`}
-                onClick={() => setType('water_level')}
+                onClick={() => handleTypeChange('water_level')}
               >
                 <Waves size={18} /> {t(lang, 'typeWater')}
               </button>
               <button
                 type="button"
                 className={`choice-btn ${type === 'blocked_road' ? 'selected' : ''}`}
-                onClick={() => setType('blocked_road')}
+                onClick={() => handleTypeChange('blocked_road')}
               >
                 <Ban size={18} /> {t(lang, 'typeBlocked')}
               </button>
               <button
                 type="button"
                 className={`choice-btn ${type === 'safe_zone' ? 'selected' : ''}`}
-                onClick={() => setType('safe_zone')}
+                onClick={() => handleTypeChange('safe_zone')}
               >
                 <ShieldCheck size={18} /> {t(lang, 'typeSafe')}
               </button>
               <button
                 type="button"
                 className={`choice-btn ${type === 'sos' ? 'selected' : ''}`}
-                onClick={() => setType('sos')}
+                onClick={() => handleTypeChange('sos')}
               >
                 <AlertTriangle size={18} /> {t(lang, 'typeSos')}
               </button>
@@ -251,7 +312,10 @@ export function ReportSheet({
                       onClick={() => setWaterSeverity(key)}
                     >
                       <span>{t(lang, labelKey)}</span>
-                      <span className={`wl-badge wl-badge-${wlStatus}`} style={{ fontSize: '0.62rem', padding: '1px 6px' }}>
+                      <span
+                        className={`wl-badge wl-badge-${wlStatus}`}
+                        style={{ fontSize: '0.62rem', padding: '1px 6px' }}
+                      >
                         {wlStatus === 'danger' && <AlertOctagon size={10} aria-hidden="true" />}
                         {wlStatus === 'warning' && <AlertTriangle size={10} aria-hidden="true" />}
                         {wlStatus === 'safe' && <CheckCircle2 size={10} aria-hidden="true" />}
@@ -303,7 +367,14 @@ export function ReportSheet({
             </div>
           )}
 
-          {/* Location & GPS */}
+          {/* Location & GPS (SOS never defaults — requires GPS or explicit map pin) */}
+          {type === 'sos' && !locationConfirmed && (
+            <div className="callout" role="alert">
+              <strong>Location required for SOS:</strong> Wait for GPS to lock or tap{' '}
+              <strong>Pick on Map</strong> to mark your exact position. No default location is used.
+            </div>
+          )}
+
           <div className="choice-grid">
             <div>
               <label className="field-label" htmlFor="rep-lat">
@@ -311,10 +382,10 @@ export function ReportSheet({
               </label>
               <input
                 id="rep-lat"
-                type="number"
-                step="0.0001"
-                value={lat}
-                onChange={(e) => setLat(Number(e.target.value))}
+                type="text"
+                readOnly
+                value={lat !== null ? String(lat) : ''}
+                placeholder={gpsLoading ? 'Locating...' : 'Not set'}
                 className="input"
               />
             </div>
@@ -324,21 +395,43 @@ export function ReportSheet({
               </label>
               <input
                 id="rep-lng"
-                type="number"
-                step="0.0001"
-                value={lng}
-                onChange={(e) => setLng(Number(e.target.value))}
+                type="text"
+                readOnly
+                value={lng !== null ? String(lng) : ''}
+                placeholder={gpsLoading ? 'Locating...' : 'Not set'}
                 className="input"
               />
             </div>
           </div>
 
           <div className="row-between">
-            <button type="button" className="pill-btn pill-btn-cyan" onClick={handleUseGps}>
-              <MapPin size={15} /> {t(lang, 'useGps')}
-            </button>
-            <span style={{ fontSize: '0.78rem', opacity: 0.85 }}>{gpsStatus || `District: ${district}`}</span>
+            <div className="row-gap">
+              <button
+                type="button"
+                className="pill-btn pill-btn-cyan"
+                onClick={requestGps}
+                disabled={gpsLoading}
+              >
+                <MapPin size={15} /> {gpsLoading ? 'Locating...' : t(lang, 'useGps')}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => onRequestMapPick(type)}
+              >
+                <MapPin size={15} /> Pick on Map
+              </button>
+            </div>
+            <span style={{ fontSize: '0.78rem', opacity: 0.85 }}>
+              {gpsStatus || (hasValidCoords ? `District: ${district}` : 'No location yet')}
+            </span>
           </div>
+
+          {locError && (
+            <div className="callout callout-white" style={{ fontSize: '0.8rem' }}>
+              {locError}
+            </div>
+          )}
 
           <div className="choice-grid">
             <DistrictPicker
@@ -352,6 +445,8 @@ export function ReportSheet({
                 if (coords) {
                   setLat(coords.lat);
                   setLng(coords.lng);
+                  setLocationConfirmed(true);
+                  setLocError(null);
                   setGpsStatus(`GPS locked · ${picked}`);
                 }
               }}
@@ -459,46 +554,54 @@ export function ReportSheet({
           <button
             type="button"
             className="cta-btn cta-primary"
-            disabled={uploading}
+            disabled={uploading || !canSubmit}
             onClick={() => void handleSubmit()}
-            style={{ width: '100%' }}
+            style={{ width: '100%', opacity: uploading || !canSubmit ? 0.55 : 1 }}
           >
             <Send size={18} />{' '}
             {uploading
               ? 'Uploading Photo...'
-              : isOffline
-                ? 'Queue Offline (IndexedDB)'
-                : t(lang, 'submitReport')}
+              : !canSubmit
+                ? 'Set Location First'
+                : isOffline
+                  ? 'Queue Offline (IndexedDB)'
+                  : t(lang, 'submitReport')}
           </button>
 
-          {/* Offline SMS Fallback Box */}
-          <div className="callout">
-            <div className="row-between" style={{ marginBottom: 6 }}>
-              <strong style={{ color: '#00E5FF', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                <MessageSquare size={15} /> {t(lang, 'smsFallbackTitle')}
-              </strong>
-              {isOffline && <span className="badge badge-cyan">OFFLINE</span>}
+          {/* Offline SMS Fallback Box — hidden completely if VITE_SMS_GATEWAY_NUMBER is not set */}
+          {isSmsGatewayConfigured && smsCode && (
+            <div className="callout">
+              <div className="row-between" style={{ marginBottom: 6 }}>
+                <strong style={{ color: '#00E5FF', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <MessageSquare size={15} /> {t(lang, 'smsFallbackTitle')}
+                </strong>
+                {isOffline && <span className="badge badge-cyan">OFFLINE</span>}
+              </div>
+              <div className="code-block">{smsCode}</div>
+              <div className="row-gap" style={{ marginTop: 8 }}>
+                <a
+                  href={buildSmsUri(smsCode)}
+                  className="pill-btn pill-btn-cyan"
+                  style={{ textDecoration: 'none' }}
+                >
+                  <MessageSquare size={14} /> {t(lang, 'openSmsApp')}
+                </a>
+                <button type="button" className="pill-btn" onClick={handleCopySms}>
+                  <Copy size={14} /> {copied ? 'Copied!' : t(lang, 'copyCode')}
+                </button>
+                <button
+                  type="button"
+                  className="pill-btn"
+                  onClick={() => {
+                    onClose();
+                    onOpenSmsSim(smsCode);
+                  }}
+                >
+                  Test in Simulator
+                </button>
+              </div>
             </div>
-            <div className="code-block">{smsCode}</div>
-            <div className="row-gap" style={{ marginTop: 8 }}>
-              <a href={buildSmsUri(smsCode)} className="pill-btn pill-btn-cyan" style={{ textDecoration: 'none' }}>
-                <MessageSquare size={14} /> {t(lang, 'openSmsApp')}
-              </a>
-              <button type="button" className="pill-btn" onClick={handleCopySms}>
-                <Copy size={14} /> {copied ? 'Copied!' : t(lang, 'copyCode')}
-              </button>
-              <button
-                type="button"
-                className="pill-btn"
-                onClick={() => {
-                  onClose();
-                  onOpenSmsSim(smsCode);
-                }}
-              >
-                Test in Simulator
-              </button>
-            </div>
-          </div>
+          )}
         </div>
       </div>
     </div>

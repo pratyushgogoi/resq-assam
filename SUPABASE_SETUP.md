@@ -64,11 +64,13 @@ Copy `.env.example` to `.env` and fill **ONLY** the two `VITE_*` browser-safe ke
 ```env
 VITE_SUPABASE_URL=https://YOUR_PROJECT_REF.supabase.co
 VITE_SUPABASE_ANON_KEY=eyJ...your-anon-public-key...
+# Optional: SMS gateway number (e.g. +91XXXXXXXXXX). SMS sending UI stays hidden if blank.
+VITE_SMS_GATEWAY_NUMBER=
 ```
 
-> **Never** prefix `SUPABASE_SERVICE_ROLE_KEY` or `SMS_WEBHOOK_SECRET` with `VITE_`. Vite bundles every `VITE_*` variable into client JavaScript.
+> **Never** prefix `SUPABASE_SERVICE_ROLE_KEY`, `SMS_WEBHOOK_SECRET`, or `MCP_API_KEY` with `VITE_`. Vite bundles every `VITE_*` variable into client JavaScript.
 
-Restart the app (`npm run dev`). The status strip badge switches from **`LOCAL DEMO STORE`** to **`SUPABASE LIVE`**.
+Restart the app (`npm run dev`). The status strip badge switches from **`LOCAL DEMO STORE`** to **`SUPABASE LIVE`**, hides the demo role dropdown, disables demo data, and enables **Responder Login** inside the Responder Dashboard.
 
 ---
 
@@ -80,28 +82,32 @@ Install the [Supabase CLI](https://supabase.com/docs/guides/cli), then run:
 supabase login
 supabase link --project-ref YOUR_PROJECT_REF
 
-# Set server-only secret (never put in browser .env)
+# Set server-only secret (REQUIRED — webhook returns 503 if unset, 401 if invalid)
 supabase secrets set SMS_WEBHOOK_SECRET="choose-a-strong-random-secret"
 
-# Deploy Edge Function (verify_jwt = false so SMS gateways can POST with x-resq-secret)
+# Deploy Edge Function (verify_jwt = false so SMS gateways can POST with secret)
 supabase functions deploy sms-webhook
 ```
 
 *(Supabase automatically injects `SUPABASE_URL` and `SUPABASE_SERVICE_ROLE_KEY` into the Edge Function runtime.)*
 
+The webhook accepts `SMS_WEBHOOK_SECRET` in **any** of three provider-compatible forms:
+- Header: `x-resq-secret: <secret>`
+- Header: `Authorization: Bearer <secret>`
+- Query param: `?token=<secret>` *(best for Twilio / Textlocal / gateways that only configure a URL)*
+
 Test it with `curl`:
 
 ```bash
-# Public water-level pin -> saved in public.reports
-curl -X POST "https://YOUR_PROJECT_REF.supabase.co/functions/v1/sms-webhook" \
+# Public water-level pin -> saved in public.reports (district auto-detected; "Unknown" if outside)
+curl -X POST "https://YOUR_PROJECT_REF.supabase.co/functions/v1/sms-webhook?token=choose-a-strong-random-secret" \
   -H "Content-Type: application/json" \
-  -H "x-resq-secret: choose-a-strong-random-secret" \
   -d '{"Body":"FLD W 3 27.4728 94.9120 Graham Bazar test","From":"+919864000111"}'
 
 # SOS pin -> saved in public.sos_requests (phone number visible to responders only)
 curl -X POST "https://YOUR_PROJECT_REF.supabase.co/functions/v1/sms-webhook" \
   -H "Content-Type: application/json" \
-  -H "x-resq-secret: choose-a-strong-random-secret" \
+  -H "Authorization: Bearer choose-a-strong-random-secret" \
   -d '{"Body":"FLD SOS 5 27.4912 94.9288 Need boat","From":"+919864000222"}'
 ```
 

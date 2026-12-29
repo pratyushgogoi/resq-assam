@@ -46,7 +46,8 @@ import {
   isSupabaseConfigured,
   submitConfirmationVote,
   subscribeRealtimeReports,
-  updateRemoteResourceAvailability
+  updateRemoteResourceAvailability,
+  type UserProfile
 } from './lib/supabase';
 import {
   runDispatchProposalAgent,
@@ -79,14 +80,18 @@ export function App() {
     return saved === 'as' ? 'as' : 'en';
   });
   const [role, setRole] = useState<UserRole>('citizen');
+  const [authProfile, setAuthProfile] = useState<UserProfile | null>(null);
+  const [authRefreshTick, setAuthRefreshTick] = useState(0);
   const [startOpen, setStartOpen] = useState<boolean>(true);
   const [scrollToLevelsTrigger, setScrollToLevelsTrigger] = useState<number>(0);
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
   const [reportDefaultType, setReportDefaultType] = useState<ReportType>('water_level');
-  const [reportCoords, setReportCoords] = useState<{ lat: number; lng: number }>({
-    lat: 27.4728,
-    lng: 94.912
+  const [reportCoords, setReportCoords] = useState<{ lat: number | null; lng: number | null }>({
+    lat: null,
+    lng: null
   });
+  const [locationPickedFromMap, setLocationPickedFromMap] = useState(false);
+  const [pickLocationMode, setPickLocationMode] = useState(false);
   const [mapCenter, setMapCenter] = useState<{ lat: number; lng: number }>({
     lat: 27.4728,
     lng: 94.912
@@ -95,7 +100,9 @@ export function App() {
   const [resetTrigger, setResetTrigger] = useState(0);
   const [focusTarget, setFocusTarget] = useState<{ lat: number; lng: number; zoom: number; ts: number } | null>(null);
 
+  // Never show demo data in live mode (Supabase configured).
   const [reports, setReports] = useState<FloodReport[]>(() => {
+    if (isSupabaseConfigured) return [];
     try {
       const raw = localStorage.getItem(STORAGE_KEY_REPORTS);
       if (raw) {
@@ -103,12 +110,13 @@ export function App() {
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch {
-      // Fallback to seed
+      // Fallback to seed in demo mode only
     }
     return SEED_REPORTS;
   });
 
   const [inventory, setInventory] = useState<ResourceInventoryItem[]>(() => {
+    if (isSupabaseConfigured) return [];
     try {
       const raw = localStorage.getItem(STORAGE_KEY_INVENTORY);
       if (raw) {
@@ -116,12 +124,12 @@ export function App() {
         if (Array.isArray(parsed) && parsed.length > 0) return parsed;
       }
     } catch {
-      // Fallback to seed
+      // Fallback to seed in demo mode only
     }
     return SEED_INVENTORY;
   });
 
-  const [stations, setStations] = useState<RiverStation[]>(DEMO_RIVER_STATIONS);
+  const [stations, setStations] = useState<RiverStation[]>(isSupabaseConfigured ? [] : DEMO_RIVER_STATIONS);
   const [liveWaterEnriched, setLiveWaterEnriched] = useState(false);
   const [districtsGeoJson, setDistrictsGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
   const [roadGraph, setRoadGraph] = useState<RoadGraph | null>(null);
@@ -134,6 +142,8 @@ export function App() {
   const [simulateOffline, setSimulateOffline] = useState(false);
   const [browserOnline, setBrowserOnline] = useState<boolean>(navigator.onLine);
   const [queuedCount, setQueuedCount] = useState(0);
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(null);
 
   const [dispatchPlans, setDispatchPlans] = useState<DispatchPlan[]>([]);
   const [agentLogs, setAgentLogs] = useState<AgentLogEntry[]>([]);
@@ -146,8 +156,9 @@ export function App() {
     setTimeout(() => setToast((cur) => (cur === msg ? null : cur)), 3400);
   }, []);
 
-  // Persist local demo state
+  // Persist local demo state ONLY when NOT in live Supabase mode
   useEffect(() => {
+    if (isSupabaseConfigured) return;
     try {
       localStorage.setItem(STORAGE_KEY_REPORTS, JSON.stringify(reports));
     } catch {
@@ -156,6 +167,7 @@ export function App() {
   }, [reports]);
 
   useEffect(() => {
+    if (isSupabaseConfigured) return;
     localStorage.setItem(STORAGE_KEY_INVENTORY, JSON.stringify(inventory));
   }, [inventory]);
 
@@ -227,9 +239,9 @@ export function App() {
       .catch(() => {});
   }, []);
 
-  // Fetch river levels (Open-Meteo GloFAS discharge + labelled DEMO stage heights)
+  // Fetch river levels (never returns demo stage heights in live mode)
   useEffect(() => {
-    void fetchRiverStations(simulateOffline).then((res) => {
+    void fetchRiverStations(simulateOffline, isSupabaseConfigured).then((res) => {
       setStations(res.stations);
       setLiveWaterEnriched(res.liveEnriched);
     });
@@ -273,13 +285,15 @@ export function App() {
 
     if (isSupabaseConfigured) {
       void fetchCurrentProfile().then((prof) => {
-        if (prof) setRole(prof.role);
+        setAuthProfile(prof);
+        setRole(prof ? prof.role : 'citizen');
       });
       void fetchRemoteReports(isResponderRole).then((remote) => {
-        if (remote && remote.length > 0) setReports(remote);
+        // In live mode, replace with exact DB result (even if empty — never fall back to demo seed).
+        setReports(remote ?? []);
       });
       void fetchRemoteInventory().then((inv) => {
-        if (inv && inv.length > 0) setInventory(inv);
+        setInventory(inv ?? []);
       });
       return subscribeRealtimeReports(
         isResponderRole,
@@ -355,7 +369,7 @@ export function App() {
       channel?.close();
       window.removeEventListener('storage', onStorage);
     };
-  }, [role, showToast]);
+  }, [role, authRefreshTick, showToast]);
 
   // Auto-recalculate A* relief route whenever reports or roadGraph change
   useEffect(() => {
@@ -395,44 +409,96 @@ export function App() {
     setActiveRoute(computed);
   }, [reports, roadGraph, routeConfig]);
 
-  // Sync IndexedDB offline queue on reconnect
+  // Sync IndexedDB offline queue on reconnect.
+  // CRITICAL: Remove a queued report ONLY after a successful upload; keep failures for retry.
   const syncOfflineQueue = useCallback(async () => {
     const queued = await getQueuedOfflineReports();
-    if (queued.length === 0) return;
+    if (queued.length === 0) {
+      setQueuedCount(0);
+      setSyncError(null);
+      return;
+    }
 
+    setIsSyncing(true);
+    setSyncError(null);
     let syncedNow = 0;
+    let failedNow = 0;
+    let lastErr = '';
+
     for (const item of queued) {
       const ready: FloodReport = { ...item, synced: true, source: 'offline_sync' };
-      setReports((prev) => mergeOrAppendReport(prev, ready, 180).reports);
-      if (isSupabaseConfigured) {
-        await insertRemoteReport(ready);
-      } else if (typeof BroadcastChannel !== 'undefined') {
-        const ch = new BroadcastChannel('resq-assam-live');
-        ch.postMessage({ kind: 'new_report', report: ready });
-        ch.close();
+      try {
+        if (isSupabaseConfigured) {
+          const uploadRes = await insertRemoteReport(ready);
+          if (!uploadRes.ok) {
+            failedNow++;
+            lastErr = uploadRes.error ?? 'Upload failed.';
+            // DO NOT remove from IndexedDB queue on failure!
+            continue;
+          }
+        } else if (typeof BroadcastChannel !== 'undefined') {
+          const ch = new BroadcastChannel('resq-assam-live');
+          ch.postMessage({ kind: 'new_report', report: ready });
+          ch.close();
+        }
+        await removeQueuedReport(item.id);
+        setReports((prev) =>
+          prev.some((r) => r.id === ready.id)
+            ? prev.map((r) => (r.id === ready.id ? ready : r))
+            : mergeOrAppendReport(prev, ready, 180).reports
+        );
+        syncedNow++;
+      } catch (err) {
+        failedNow++;
+        lastErr = err instanceof Error ? err.message : 'Network error.';
       }
-      await removeQueuedReport(item.id);
-      syncedNow++;
     }
-    setQueuedCount(0);
-    showToast(`Synced ${syncedNow} queued offline report(s) to map!`);
+
+    const remaining = await getQueuedOfflineReports();
+    setQueuedCount(remaining.length);
+    setIsSyncing(false);
+
+    if (failedNow > 0) {
+      setSyncError(`${failedNow} queued report(s) failed to upload: ${lastErr}`);
+      showToast(`Sync failed for ${failedNow} report(s). Tap Retry to try again.`);
+    } else if (syncedNow > 0) {
+      setSyncError(null);
+      showToast(`Synced ${syncedNow} queued offline report(s)!`);
+    }
   }, [showToast]);
 
   useEffect(() => {
-    if (!isOffline && queuedCount > 0) {
+    if (!isOffline && queuedCount > 0 && !isSyncing && !syncError) {
       void syncOfflineQueue();
     }
-  }, [isOffline, queuedCount, syncOfflineQueue]);
+  }, [isOffline, queuedCount, isSyncing, syncError, syncOfflineQueue]);
 
-  // Submit new report (either immediate or queued to IndexedDB if offline)
+  // Submit new report (queue in IndexedDB if offline OR if live upload fails)
   const handleSubmitReport = async (incoming: FloodReport) => {
     if (isOffline) {
       await enqueueOfflineReport(incoming);
-      setQueuedCount((c) => c + 1);
-      // Still show locally as unsynced preview pin so user sees feedback
+      const q = await getQueuedOfflineReports();
+      setQueuedCount(q.length);
       setReports((prev) => mergeOrAppendReport(prev, { ...incoming, synced: false }, 180).reports);
       showToast('Offline: Report queued in IndexedDB. Will sync on reconnect.');
       return;
+    }
+
+    if (isSupabaseConfigured) {
+      const uploadRes = await insertRemoteReport(incoming);
+      if (!uploadRes.ok) {
+        // Keep safely in IndexedDB queue for retry instead of losing data!
+        await enqueueOfflineReport(incoming);
+        const q = await getQueuedOfflineReports();
+        setQueuedCount(q.length);
+        setSyncError(`Upload failed: ${uploadRes.error ?? 'Unknown error'}`);
+        showToast('Upload failed — report saved in offline queue for retry.');
+        return;
+      }
+    } else if (typeof BroadcastChannel !== 'undefined') {
+      const ch = new BroadcastChannel('resq-assam-live');
+      ch.postMessage({ kind: 'new_report', report: incoming });
+      ch.close();
     }
 
     let mergedId: string | null = null;
@@ -441,20 +507,15 @@ export function App() {
       mergedId = res.mergedIntoId;
       return res.reports;
     });
-    if (isSupabaseConfigured) {
-      void insertRemoteReport(incoming);
-    } else if (typeof BroadcastChannel !== 'undefined') {
-      const ch = new BroadcastChannel('resq-assam-live');
-      ch.postMessage({ kind: 'new_report', report: incoming });
-      ch.close();
-    }
     setFocusTarget({ lat: incoming.lat, lng: incoming.lng, zoom: 14, ts: Date.now() });
     showToast(
       mergedId
         ? `Duplicate nearby detected — merged into existing pin (${mergedId}).`
         : incoming.source === 'sms'
-          ? `SMS parsed! Dropped ${incoming.type.replace('_', ' ')} pin.`
-          : `Report pinned on Assam Map!`
+          ? `SMS parsed! Dropped ${incoming.type.replace('_', ' ')} pin (${incoming.district}).`
+          : incoming.type === 'sos'
+            ? `SOS submitted separately (never auto-merged) in ${incoming.district}.`
+            : `Report pinned in ${incoming.district}!`
     );
   };
 
@@ -538,9 +599,15 @@ export function App() {
   };
 
   const handleMergeDuplicate = (duplicateId: string) => {
+    const target = reports.find((r) => r.id === duplicateId);
+    if (!target) return;
+    if (target.type === 'sos') {
+      showToast('SOS requests are never auto-merged. Verify individually.');
+      return;
+    }
     setReports((prev) => {
       const dup = prev.find((r) => r.id === duplicateId);
-      if (!dup) return prev;
+      if (!dup || dup.type === 'sos') return prev;
       const others = prev.filter((r) => r.id !== duplicateId);
       return mergeOrAppendReport(others, dup, 400).reports;
     });
@@ -582,9 +649,20 @@ export function App() {
     showToast('Dispatch proposal rejected.');
   };
 
-  const openReportModal = (type: ReportType, lat?: number, lng?: number) => {
+  const openReportModal = (type: ReportType, lat?: number, lng?: number, pickedFromMap = false) => {
     setReportDefaultType(type);
-    setReportCoords({ lat: lat ?? mapCenter.lat, lng: lng ?? mapCenter.lng });
+    if (type === 'sos' && !pickedFromMap) {
+      // Never default SOS location — force GPS request or explicit map pick.
+      setReportCoords({ lat: null, lng: null });
+      setLocationPickedFromMap(false);
+    } else if (lat !== undefined && lng !== undefined) {
+      setReportCoords({ lat, lng });
+      setLocationPickedFromMap(pickedFromMap);
+    } else {
+      setReportCoords({ lat: mapCenter.lat, lng: mapCenter.lng });
+      setLocationPickedFromMap(false);
+    }
+    setPickLocationMode(false);
     navigateToMap('report');
   };
 
@@ -604,7 +682,7 @@ export function App() {
           navigateToMap('none');
         }}
         onReport={() => openReportModal('water_level', 27.4728, 94.912)}
-        onNeedHelp={() => openReportModal('sos', 27.4728, 94.912)}
+        onNeedHelp={() => openReportModal('sos')}
       />
 
       {/* Top Header */}
@@ -684,9 +762,16 @@ export function App() {
               type="button"
               className="badge badge-outline-cyan"
               style={{ cursor: 'pointer' }}
+              disabled={isSyncing}
               onClick={() => void syncOfflineQueue()}
+              title={syncError ?? 'Sync queued offline reports'}
             >
-              <RefreshCw size={11} /> {t(lang, 'pendingQueue')}: {queuedCount}
+              <RefreshCw size={11} />{' '}
+              {isSyncing
+                ? 'Syncing...'
+                : syncError
+                  ? `Retry Sync (${queuedCount})`
+                  : `${t(lang, 'pendingQueue')}: ${queuedCount}`}
             </button>
           )}
 
@@ -705,21 +790,56 @@ export function App() {
         </div>
 
         <div className="status-group">
-          <label htmlFor="role-switcher" style={{ opacity: 0.78, fontWeight: 700 }}>
-            {t(lang, 'roleLabel')}
-          </label>
-          <select
-            id="role-switcher"
-            className="role-select"
-            value={role}
-            onChange={(e) => setRole(e.target.value as UserRole)}
-          >
-            <option value="citizen">{t(lang, 'roleCitizen')}</option>
-            <option value="volunteer">{t(lang, 'roleVolunteer')}</option>
-            <option value="responder">{t(lang, 'roleResponder')}</option>
-          </select>
+          {isSupabaseConfigured ? (
+            <span className="badge badge-outline-cyan">
+              {authProfile ? authProfile.role.toUpperCase() : 'CITIZEN'}
+            </span>
+          ) : (
+            <>
+              <label htmlFor="role-switcher" style={{ opacity: 0.78, fontWeight: 700 }}>
+                {t(lang, 'roleLabel')}
+              </label>
+              <select
+                id="role-switcher"
+                className="role-select"
+                value={role}
+                onChange={(e) => setRole(e.target.value as UserRole)}
+              >
+                <option value="citizen">{t(lang, 'roleCitizen')}</option>
+                <option value="volunteer">{t(lang, 'roleVolunteer')}</option>
+                <option value="responder">{t(lang, 'roleResponder')}</option>
+              </select>
+            </>
+          )}
         </div>
       </div>
+
+      {/* Sync Error Banner with Retry button */}
+      {syncError && queuedCount > 0 && (
+        <div
+          className="callout"
+          role="alert"
+          style={{
+            margin: '0 12px',
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            gap: 10,
+            borderRadius: 0,
+            borderTop: 'none'
+          }}
+        >
+          <span style={{ fontSize: '0.8rem' }}>{syncError}</span>
+          <button
+            type="button"
+            className="pill-btn pill-btn-cyan"
+            style={{ minHeight: 32 }}
+            onClick={() => void syncOfflineQueue()}
+          >
+            Retry Sync
+          </button>
+        </div>
+      )}
 
       {/* Main Interactive Assam Map */}
       <AssamMap
@@ -735,7 +855,16 @@ export function App() {
         onCenterChange={(lat, lng) => setMapCenter({ lat, lng })}
         onConfirmReport={handleConfirm}
         onDisputeReport={handleDispute}
-        onQuickReportAt={(lat, lng) => openReportModal('water_level', lat, lng)}
+        onQuickReportAt={(lat, lng) => openReportModal('water_level', lat, lng, true)}
+        pickLocationMode={pickLocationMode}
+        onPickLocation={(lat, lng) => {
+          setPickLocationMode(false);
+          openReportModal(reportDefaultType, Number(lat.toFixed(5)), Number(lng.toFixed(5)), true);
+        }}
+        onCancelPickLocation={() => {
+          setPickLocationMode(false);
+          setActivePanel('report');
+        }}
         resetTrigger={resetTrigger}
         simulateOffline={simulateOffline}
       />
@@ -794,17 +923,23 @@ export function App() {
 
       {/* Modals / Bottom Sheets */}
       <ReportSheet
-        key={`${reportDefaultType}-${reportCoords.lat.toFixed(4)}-${reportCoords.lng.toFixed(4)}-${activePanel}`}
+        key={`${reportDefaultType}-${reportCoords.lat ?? 'none'}-${reportCoords.lng ?? 'none'}-${locationPickedFromMap ? 'p' : 'g'}-${activePanel}`}
         open={activePanel === 'report'}
         lang={lang}
         role={role}
         defaultType={reportDefaultType}
         defaultLat={reportCoords.lat}
         defaultLng={reportCoords.lng}
-        defaultDistrict={selectedDistrict || 'Dibrugarh'}
+        locationPickedFromMap={locationPickedFromMap}
         districtsGeoJson={districtsGeoJson}
         isOffline={isOffline}
         onClose={() => setActivePanel('none')}
+        onRequestMapPick={(curType) => {
+          setReportDefaultType(curType);
+          setActivePanel('none');
+          setPickLocationMode(true);
+          showToast('Tap anywhere on the map to place your pin.');
+        }}
         onSubmit={(rep) => void handleSubmitReport(rep)}
         onOpenSmsSim={(code) => {
           setSmsPrefill(code);
@@ -835,6 +970,7 @@ export function App() {
       <SmsSimulatorModal
         open={activePanel === 'sms'}
         lang={lang}
+        districtsGeoJson={districtsGeoJson}
         prefillCode={smsPrefill}
         onClose={() => setActivePanel('none')}
         onInjectReport={(rep) => void handleSubmitReport(rep)}
@@ -844,6 +980,8 @@ export function App() {
         open={activePanel === 'dashboard'}
         lang={lang}
         role={role}
+        authProfile={authProfile}
+        onAuthChange={() => setAuthRefreshTick((t) => t + 1)}
         reports={reports}
         stations={stations}
         inventory={inventory}

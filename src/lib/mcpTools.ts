@@ -127,7 +127,8 @@ export function executeMcpTool(
 
     case 'find_duplicate_reports': {
       const radius = typeof args.radiusMeters === 'number' ? args.radiusMeters : 250;
-      const active = ctx.reports.filter((r) => r.status === 'active');
+      // Never auto-merge or flag SOS requests as duplicates — every SOS stays separate.
+      const active = ctx.reports.filter((r) => r.status === 'active' && r.type !== 'sos');
       const clusters: { primaryId: string; duplicateId: string; type: string; distanceM: number; district: string }[] = [];
       for (let i = 0; i < active.length; i++) {
         for (let j = i + 1; j < active.length; j++) {

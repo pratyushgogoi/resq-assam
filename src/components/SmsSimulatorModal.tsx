@@ -7,6 +7,7 @@ import { parseSmsCode } from '../lib/smsProtocol';
 interface SmsSimulatorModalProps {
   open: boolean;
   lang: Language;
+  districtsGeoJson: GeoJSON.FeatureCollection | null;
   prefillCode?: string;
   onClose: () => void;
   onInjectReport: (report: FloodReport) => void;
@@ -22,6 +23,7 @@ const EXAMPLES = [
 export function SmsSimulatorModal({
   open,
   lang,
+  districtsGeoJson,
   prefillCode,
   onClose,
   onInjectReport
@@ -40,10 +42,10 @@ export function SmsSimulatorModal({
 
   if (!open) return null;
 
-  const preview = parseSmsCode(rawSms);
+  const preview = parseSmsCode(rawSms, districtsGeoJson);
 
   const handleSend = () => {
-    const res = parseSmsCode(rawSms);
+    const res = parseSmsCode(rawSms, districtsGeoJson);
     if (!res.ok || !res.report) {
       setError(res.error ?? 'Failed to parse SMS.');
       setLastParsed(null);

@@ -1,4 +1,16 @@
 import type { FloodReport, ReportType, WaterSeverity } from '../types';
+import { findDistrictByLatLng } from './districtUtils';
+
+/**
+ * SMS gateway number comes strictly from VITE_SMS_GATEWAY_NUMBER.
+ * If unset, SMS sending UI is hidden automatically.
+ */
+export const SMS_GATEWAY_NUMBER = (
+  (typeof import.meta !== 'undefined' && (import.meta.env?.VITE_SMS_GATEWAY_NUMBER as string | undefined)) ||
+  ''
+).trim();
+
+export const isSmsGatewayConfigured = Boolean(SMS_GATEWAY_NUMBER);
 
 /**
  * Compact SMS Protocol (shared by client sms: launcher, SMS Simulator, and /api/sms-webhook):
@@ -6,8 +18,6 @@ import type { FloodReport, ReportType, WaterSeverity } from '../types';
  *   FLD B <1|2> <LAT> <LNG> [NOTE]       -> blocked_road (1=partial, 2=full)
  *   FLD S <CAP> <LAT> <LNG> [NOTE]       -> safe_zone (capacity)
  *   FLD SOS <PEOPLE> <LAT> <LNG> [NOTE]  -> sos (number of stranded people)
- *
- * Example: FLD W 3 27.4728 94.9120
  */
 
 const CODE_TO_WATER: Record<string, WaterSeverity> = {
@@ -59,8 +69,10 @@ export function encodeSmsCode(params: {
     : `FLD ${code} ${val} ${latStr} ${lngStr}`;
 }
 
-export function buildSmsUri(body: string, gatewayNumber = '+919999911200'): string {
-  return `sms:${gatewayNumber}?body=${encodeURIComponent(body)}`;
+export function buildSmsUri(body: string, gatewayNumber = SMS_GATEWAY_NUMBER): string {
+  const clean = gatewayNumber.trim();
+  if (!clean) return '';
+  return `sms:${clean}?body=${encodeURIComponent(body)}`;
 }
 
 export interface ParsedSmsResult {
@@ -69,7 +81,14 @@ export interface ParsedSmsResult {
   report?: FloodReport;
 }
 
-export function parseSmsCode(rawMessage: string, guessDistrict = 'Dibrugarh'): ParsedSmsResult {
+/**
+ * Parses a compact SMS report code and detects its district from Assam GeoJSON boundaries.
+ * Uses "Unknown" if the coordinates lie outside Assam (or if GeoJSON is unavailable).
+ */
+export function parseSmsCode(
+  rawMessage: string,
+  districtsGeoJson: GeoJSON.FeatureCollection | null = null
+): ParsedSmsResult {
   const trimmed = rawMessage.trim().toUpperCase();
   const rawParts = rawMessage.trim().split(/\s+/);
   const parts = trimmed.split(/\s+/);
@@ -87,10 +106,10 @@ export function parseSmsCode(rawMessage: string, guessDistrict = 'Dibrugarh'): P
   const lng = Number.parseFloat(parts[4]);
   const note = rawParts.slice(5).join(' ').trim();
 
-  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < 23.5 || lat > 28.5 || lng < 89 || lng > 96.5) {
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180) {
     return {
       ok: false,
-      error: 'Coordinates out of Assam bounds (lat 23.5–28.5, lng 89.0–96.5).'
+      error: 'Invalid latitude/longitude coordinates.'
     };
   }
 
@@ -127,14 +146,7 @@ export function parseSmsCode(rawMessage: string, guessDistrict = 'Dibrugarh'): P
     return { ok: false, error: `Unknown code "${typeCode}". Use W, B, S, or SOS.` };
   }
 
-  // Approximate district guess from coords for pilot + key Assam cities
-  let district = guessDistrict;
-  if (lat > 27.2 && lat < 27.65 && lng > 94.65 && lng < 95.3) district = 'Dibrugarh';
-  else if (lat > 26.05 && lat < 26.3 && lng > 91.55 && lng < 91.95) district = 'Kamrup Metropolitan';
-  else if (lat > 26.6 && lat < 27.0 && lng > 94.0 && lng < 94.45) district = 'Jorhat';
-  else if (lat > 24.7 && lat < 25.0 && lng > 92.65 && lng < 92.95) district = 'Cachar';
-  else if (lat > 26.55 && lat < 26.8 && lng > 92.65 && lng < 92.95) district = 'Sonitpur';
-  else if (lat > 26.15 && lat < 26.5 && lng > 92.5 && lng < 92.9) district = 'Nagaon';
+  const district = findDistrictByLatLng(districtsGeoJson, lat, lng) ?? 'Unknown';
 
   return {
     ok: true,

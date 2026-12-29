@@ -1,21 +1,71 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
 import { executeMcpTool, MCP_TOOLS } from '../src/lib/mcpTools';
-import { SEED_INVENTORY, SEED_REPORTS } from '../src/data/seedData';
-import type { FloodReport, ResourceInventoryItem } from '../src/types';
+import type { FloodReport, ResourceInventoryItem, RoadGraph } from '../src/types';
+
+function timingSafeMatch(a: string, b: string): boolean {
+  const ab = Buffer.from(a);
+  const bb = Buffer.from(b);
+  if (ab.length !== bb.length) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+let cachedGraph: RoadGraph | null = null;
+function loadRoadGraph(): RoadGraph | null {
+  if (cachedGraph) return cachedGraph;
+  try {
+    const filePath = path.join(process.cwd(), 'public', 'data', 'dibrugarh-roads.json');
+    cachedGraph = JSON.parse(fs.readFileSync(filePath, 'utf8')) as RoadGraph;
+    return cachedGraph;
+  } catch {
+    return null;
+  }
+}
 
 /**
  * Vercel Serverless Function: GET/POST /api/mcp
- * Exposes ResQ reports, routing, and resource inventory as MCP-compatible tools over HTTP JSON-RPC.
- * - GET /api/mcp -> returns tool definitions
- * - POST /api/mcp -> { tool: "rank_sos_reports", arguments: { district: "Dibrugarh" } }
+ * PROTECTED endpoint: requires server-side `MCP_API_KEY` via
+ * `Authorization: Bearer <MCP_API_KEY>` or `x-mcp-api-key: <MCP_API_KEY>`.
+ * Reads live data strictly from the new Supabase tables:
+ *   - `public.reports`
+ *   - `public.sos_requests`
+ *   - `public.resources`
+ * NEVER falls back to demo/seed data in live server mode.
  */
 export default async function handler(
-  req: { method?: string; body?: Record<string, unknown> },
+  req: {
+    method?: string;
+    headers?: Record<string, string | string[] | undefined>;
+    body?: Record<string, unknown>;
+  },
   res: { status: (code: number) => { json: (data: unknown) => void } }
 ) {
+  const expectedKey = (process.env.MCP_API_KEY ?? '').trim();
+  if (!expectedKey) {
+    return res.status(503).json({
+      ok: false,
+      error: 'MCP endpoint disabled: MCP_API_KEY is not configured on the server.'
+    });
+  }
+
+  const authHeader = req.headers?.authorization ?? req.headers?.Authorization;
+  const apiKeyHeader = req.headers?.['x-mcp-api-key'];
+  const provided =
+    typeof authHeader === 'string' && authHeader.toLowerCase().startsWith('bearer ')
+      ? authHeader.slice(7).trim()
+      : typeof apiKeyHeader === 'string'
+        ? apiKeyHeader.trim()
+        : '';
+
+  if (!provided || !timingSafeMatch(provided, expectedKey)) {
+    return res.status(401).json({ ok: false, error: 'Unauthorized: invalid or missing MCP API key.' });
+  }
+
   if (req.method === 'GET') {
     return res.status(200).json({
       name: 'resq-assam-mcp',
-      version: '1.0.0',
+      version: '2.0.0',
       tools: MCP_TOOLS
     });
   }
@@ -24,56 +74,105 @@ export default async function handler(
     return res.status(405).json({ ok: false, error: 'Use GET to list tools or POST to execute a tool.' });
   }
 
-  const body = req.body ?? {};
-  const toolName = String(body.tool ?? body.name ?? '');
-  const args = (body.arguments ?? body.args ?? {}) as Record<string, unknown>;
-
-  let reports: FloodReport[] = SEED_REPORTS;
-  const inventory: ResourceInventoryItem[] = SEED_INVENTORY;
-
-  // Optionally hydrate live reports from Supabase if configured
   const supabaseUrl = process.env.SUPABASE_URL;
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (supabaseUrl && serviceKey) {
-    try {
-      const r = await fetch(`${supabaseUrl}/rest/v1/flood_reports?status=eq.active&select=*`, {
-        headers: { apikey: serviceKey, Authorization: `Bearer ${serviceKey}` }
-      });
-      if (r.ok) {
-        const rows = (await r.json()) as Record<string, unknown>[];
-        if (rows.length > 0) {
-          reports = rows.map((row) => ({
-            id: String(row.id),
-            type: row.type as FloodReport['type'],
-            waterSeverity: row.water_severity as FloodReport['waterSeverity'],
-            roadBlockedLevel: row.road_blocked_level as FloodReport['roadBlockedLevel'],
-            peopleCount: typeof row.people_count === 'number' ? row.people_count : undefined,
-            note: String(row.note ?? ''),
-            lat: Number(row.lat),
-            lng: Number(row.lng),
-            district: String(row.district ?? 'Dibrugarh'),
-            locationLabel: row.location_label ? String(row.location_label) : undefined,
-            createdAt: String(row.created_at),
-            expiresAt: String(row.expires_at),
-            confirmations: Number(row.confirmations ?? 1),
-            disputes: Number(row.disputes ?? 0),
-            duplicateCount: Number(row.duplicate_count ?? 0),
-            source: (row.source as FloodReport['source']) ?? 'app',
-            status: 'active',
-            reporterRole: 'citizen'
-          }));
-        }
-      }
-    } catch {
-      // Fallback to seeded demo reports
-    }
+  if (!supabaseUrl || !serviceKey) {
+    return res.status(503).json({
+      ok: false,
+      error: 'Server missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY.'
+    });
   }
 
-  const result = executeMcpTool(toolName, args, {
-    reports,
-    inventory,
-    roadGraph: null
-  });
+  const headers = {
+    apikey: serviceKey,
+    Authorization: `Bearer ${serviceKey}`
+  };
 
-  return res.status(200).json(result);
+  try {
+    const [repRes, sosRes, invRes] = await Promise.all([
+      fetch(`${supabaseUrl}/rest/v1/reports?status=eq.active&select=*`, { headers }),
+      fetch(`${supabaseUrl}/rest/v1/sos_requests?status=in.(open,assigned)&select=*`, { headers }),
+      fetch(`${supabaseUrl}/rest/v1/resources?select=*`, { headers })
+    ]);
+
+    if (!repRes.ok || !sosRes.ok || !invRes.ok) {
+      return res.status(502).json({
+        ok: false,
+        error: 'Failed to load live data from Supabase tables (reports / sos_requests / resources).'
+      });
+    }
+
+    const repRows = (await repRes.json()) as Record<string, unknown>[];
+    const sosRows = (await sosRes.json()) as Record<string, unknown>[];
+    const invRows = (await invRes.json()) as Record<string, unknown>[];
+
+    const reports: FloodReport[] = [
+      ...repRows.map((row) => ({
+        id: String(row.id),
+        type: row.type as FloodReport['type'],
+        waterSeverity: (row.water_severity as FloodReport['waterSeverity']) ?? undefined,
+        roadBlockedLevel: (row.road_blocked_level as FloodReport['roadBlockedLevel']) ?? undefined,
+        peopleCount: typeof row.capacity === 'number' ? row.capacity : undefined,
+        note: String(row.note ?? ''),
+        lat: Number(row.lat),
+        lng: Number(row.lng),
+        district: String(row.district ?? 'Unknown'),
+        locationLabel: row.location_label ? String(row.location_label) : undefined,
+        createdAt: String(row.created_at),
+        expiresAt: String(row.expires_at),
+        confirmations: Number(row.confirmations ?? 0),
+        disputes: Number(row.disputes ?? 0),
+        duplicateCount: Number(row.duplicate_count ?? 0),
+        source: (row.source as FloodReport['source']) ?? 'app',
+        status: 'active' as const,
+        reporterRole: (row.reporter_role as FloodReport['reporterRole']) ?? 'citizen'
+      })),
+      ...sosRows.map((row) => ({
+        id: String(row.id),
+        type: 'sos' as const,
+        peopleCount: Number(row.people_count ?? 1),
+        note: String(row.note ?? ''),
+        lat: Number(row.lat),
+        lng: Number(row.lng),
+        district: String(row.district ?? 'Unknown'),
+        locationLabel: row.location_label ? String(row.location_label) : undefined,
+        createdAt: String(row.created_at),
+        expiresAt: String(row.expires_at),
+        confirmations: Number(row.confirmations ?? 0),
+        disputes: Number(row.disputes ?? 0),
+        duplicateCount: Number(row.duplicate_count ?? 0),
+        source: (row.source as FloodReport['source']) ?? 'app',
+        status: 'active' as const,
+        reporterRole: (row.reporter_role as FloodReport['reporterRole']) ?? 'citizen'
+      }))
+    ];
+
+    const inventory: ResourceInventoryItem[] = invRows.map((row) => ({
+      id: String(row.id),
+      name: String(row.name),
+      nameAs: String(row.name_as ?? row.name),
+      category: row.category as ResourceInventoryItem['category'],
+      total: Number(row.total),
+      available: Number(row.available),
+      depotName: String(row.depot_name),
+      lat: Number(row.lat),
+      lng: Number(row.lng)
+    }));
+
+    const body = req.body ?? {};
+    const toolName = String(body.tool ?? body.name ?? '');
+    const args = (body.arguments ?? body.args ?? {}) as Record<string, unknown>;
+
+    const result = executeMcpTool(toolName, args, {
+      reports,
+      inventory,
+      roadGraph: loadRoadGraph()
+    });
+    return res.status(200).json(result);
+  } catch (err) {
+    return res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Unexpected server error.'
+    });
+  }
 }

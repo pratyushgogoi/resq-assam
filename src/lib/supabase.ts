@@ -163,8 +163,10 @@ export async function fetchRemoteReports(isResponder = false): Promise<FloodRepo
   return merged;
 }
 
-export async function insertRemoteReport(report: FloodReport): Promise<boolean> {
-  if (!supabase) return false;
+export async function insertRemoteReport(
+  report: FloodReport
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured.' };
 
   if (report.type === 'sos') {
     const { error } = await supabase.from('sos_requests').insert({
@@ -184,7 +186,7 @@ export async function insertRemoteReport(report: FloodReport): Promise<boolean> 
       source: report.source,
       status: 'open'
     });
-    return !error;
+    return error ? { ok: false, error: error.message } : { ok: true };
   }
 
   const { error } = await supabase.from('reports').insert({
@@ -206,7 +208,7 @@ export async function insertRemoteReport(report: FloodReport): Promise<boolean> 
     status: 'active',
     expires_at: report.expiresAt
   });
-  return !error;
+  return error ? { ok: false, error: error.message } : { ok: true };
 }
 
 export async function submitConfirmationVote(

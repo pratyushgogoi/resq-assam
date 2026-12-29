@@ -49,17 +49,27 @@ The app runs immediately in **Local Demo Mode** (persisting to `localStorage` + 
 
 ## Supabase Setup (Optional Live Realtime Backend)
 
+Follow the complete step-by-step guide in [`SUPABASE_SETUP.md`](./SUPABASE_SETUP.md):
+
 1. Create a Supabase project.
-2. Run [`supabase/schema.sql`](./supabase/schema.sql) in the SQL Editor.
+2. Run the ordered migrations in **SQL Editor**:
+   - [`supabase/migrations/0001_schema.sql`](./supabase/migrations/0001_schema.sql) — tables (`profiles`, `reports`, `sos_requests`, `confirmations`, `resources`), role triggers, and non-PII views.
+   - [`supabase/migrations/0002_rls_policies.sql`](./supabase/migrations/0002_rls_policies.sql) — table-level `REVOKE` + column-level `GRANT`, strict RLS, `report-photos` Storage bucket, and `supabase_realtime`.
+   - [`supabase/seed.sql`](./supabase/seed.sql) — optional demo data (for non-live demos only).
 3. Copy `.env.example` to `.env` and fill in:
    ```env
+   # Browser-safe public keys
    VITE_SUPABASE_URL=https://YOUR_PROJECT.supabase.co
    VITE_SUPABASE_ANON_KEY=YOUR_ANON_KEY
+   VITE_SMS_GATEWAY_NUMBER=+91XXXXXXXXXX   # Optional — hides SMS sending UI if unset
+
+   # Server-only secrets (NEVER prefix with VITE_)
    SUPABASE_URL=https://YOUR_PROJECT.supabase.co
    SUPABASE_SERVICE_ROLE_KEY=YOUR_SERVICE_ROLE_KEY
-   SMS_WEBHOOK_SECRET=choose-a-shared-secret
+   SMS_WEBHOOK_SECRET=choose-a-strong-random-secret
+   MCP_API_KEY=choose-a-strong-mcp-api-key
    ```
-4. Restart `npm run dev` — the status strip switches from `LOCAL DEMO STORE` to `SUPABASE LIVE`.
+4. Restart `npm run dev` — the status strip switches from `LOCAL DEMO STORE` to `SUPABASE LIVE`, hides the demo role dropdown, disables demo data, and enables **Responder Login** inside the Responder Dashboard.
 
 ---
 
@@ -75,9 +85,9 @@ Examples:
 - `FLD S 90 27.4680 94.9080 School hall` — Safe zone (capacity 90)
 - `FLD SOS 6 27.4920 94.9305 Need boat` — SOS for 6 stranded people
 
-Test `POST /api/sms-webhook`:
+Test `POST /api/sms-webhook` (`SMS_WEBHOOK_SECRET` is mandatory — accepted via `x-resq-secret`, `Authorization: Bearer <secret>`, or `?token=<secret>`):
 ```bash
-curl -X POST https://your-app.vercel.app/api/sms-webhook \
+curl -X POST "https://your-app.vercel.app/api/sms-webhook?token=YOUR_SECRET" \
   -H "Content-Type: application/json" \
   -d '{"Body":"FLD W 3 27.4728 94.9120"}'
 ```
@@ -92,10 +102,11 @@ npm install
 npm start
 ```
 
-Or query the serverless HTTP endpoint:
+Or query the **protected** serverless HTTP endpoint (requires `Authorization: Bearer <MCP_API_KEY>` or `x-mcp-api-key`):
 ```bash
-curl https://your-app.vercel.app/api/mcp
+curl -H "Authorization: Bearer YOUR_MCP_API_KEY" https://your-app.vercel.app/api/mcp
 curl -X POST https://your-app.vercel.app/api/mcp \
+  -H "Authorization: Bearer YOUR_MCP_API_KEY" \
   -H "Content-Type: application/json" \
   -d '{"tool":"rank_sos_reports","arguments":{"district":"Dibrugarh"}}'
 ```

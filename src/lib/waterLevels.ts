@@ -127,10 +127,18 @@ export const DEMO_RIVER_STATIONS: RiverStation[] = [
  * Attempts to enrich stations with live river discharge from Open-Meteo Flood API (GloFAS).
  * Never fails loudly; preserves clearly labelled DEMO stage heights if offline or blocked.
  */
-export async function fetchRiverStations(simulateOffline = false): Promise<{
+export async function fetchRiverStations(
+  simulateOffline = false,
+  isLiveMode = false
+): Promise<{
   stations: RiverStation[];
   liveEnriched: boolean;
 }> {
+  // Never show demo/fake stage data in live mode.
+  if (isLiveMode) {
+    return { stations: [], liveEnriched: false };
+  }
+
   if (simulateOffline || !navigator.onLine) {
     return { stations: DEMO_RIVER_STATIONS, liveEnriched: false };
   }

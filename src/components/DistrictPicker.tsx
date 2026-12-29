@@ -42,8 +42,8 @@ export function DistrictPicker({
     [districtsGeoJson]
   );
 
-  // Ensure displayed value always corresponds to a valid district from the list
-  const validValue = districts.includes(value) ? value : 'Dibrugarh';
+  // Display matched GeoJSON district, or "Unknown" when coordinates lie outside Assam / unset.
+  const validValue = districts.includes(value) ? value : 'Unknown';
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();

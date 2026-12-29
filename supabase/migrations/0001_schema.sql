@@ -215,7 +215,9 @@ create trigger on_auth_user_created
   after insert on auth.users
   for each row execute function public.handle_new_user();
 
--- Prevent non-responders from escalating their own profile role
+-- Prevent non-responders from escalating their own profile role.
+-- Allows trusted SQL Editor / service_role / postgres sessions (where auth.uid() is null
+-- or role is postgres/service_role/supabase_admin) to promote the first responder.
 create or replace function public.prevent_role_self_escalation()
 returns trigger
 language plpgsql
@@ -223,8 +225,15 @@ security definer
 set search_path = public
 as $$
 begin
-  if new.role <> old.role and not public.is_responder() then
-    raise exception 'Only responders can change user roles.';
+  if new.role <> old.role then
+    if not (
+      public.is_responder()
+      or auth.uid() is null
+      or current_setting('request.jwt.claim.role', true) = 'service_role'
+      or current_user in ('postgres', 'supabase_admin')
+    ) then
+      raise exception 'Only responders (or SQL admin) can change user roles.';
+    end if;
   end if;
   new.updated_at := now();
   return new;

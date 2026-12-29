@@ -82,14 +82,25 @@ export const SEVERITY_LABELS: Record<WaterSeverity, string> = {
 };
 
 /**
- * Merges a newly incoming report into an existing nearby active report of the same type
+ * Merges a newly incoming non-SOS report into an existing nearby active report of the same type
  * (within radiusMeters, default 180m) so duplicates collapse cleanly into one pin.
+ * SOS requests are NEVER auto-merged — every distress call stays separate for safety.
  */
 export function mergeOrAppendReport(
   existing: FloodReport[],
   incoming: FloodReport,
   radiusMeters = 180
 ): { reports: FloodReport[]; mergedIntoId: string | null } {
+  // Exact ID deduplication (e.g. realtime echo of own insert) without merging distinct SOS requests
+  if (existing.some((r) => r.id === incoming.id)) {
+    return { reports: existing, mergedIntoId: null };
+  }
+
+  // Never auto-merge SOS requests
+  if (incoming.type === 'sos') {
+    return { reports: [incoming, ...existing], mergedIntoId: null };
+  }
+
   const matchIndex = existing.findIndex((r) => {
     if (r.status !== 'active') return false;
     if (r.type !== incoming.type) return false;
@@ -102,10 +113,7 @@ export function mergeOrAppendReport(
   }
 
   const target = existing[matchIndex];
-  const mergedPeople =
-    incoming.type === 'sos'
-      ? Math.max(target.peopleCount ?? 0, incoming.peopleCount ?? 0)
-      : target.peopleCount ?? incoming.peopleCount;
+  const mergedPeople = target.peopleCount ?? incoming.peopleCount;
 
   let mergedSeverity = target.waterSeverity;
   if (incoming.type === 'water_level' && incoming.waterSeverity) {

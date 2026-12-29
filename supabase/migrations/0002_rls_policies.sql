@@ -26,9 +26,9 @@ create policy "Users update own profile"
   with check (auth.uid() = id or public.is_responder());
 
 -- ---------------- REPORTS ----------------
--- Public/anon reads go through `public_reports` view (omits reporter_phone)
--- Base table SELECT excludes `reporter_phone` via column privileges for anon/citizen/volunteer!
-revoke select (reporter_phone) on public.reports from anon, authenticated;
+-- First revoke ALL table-level SELECT from anon and authenticated,
+-- then explicitly grant SELECT ONLY on non-private columns (omitting `reporter_phone`).
+revoke select on table public.reports from anon, authenticated;
 grant select (
   id, type, water_severity, road_blocked_level, capacity, note,
   lat, lng, district, location_label, photo_path, photo_url,

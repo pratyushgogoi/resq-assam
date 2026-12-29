@@ -26,12 +26,15 @@ import { t } from '../lib/i18n';
 import { computeSosUrgencyScore } from '../lib/astar';
 import { executeMcpTool, MCP_TOOLS } from '../lib/mcpTools';
 import { getStationStatus, getWaterSeverityStatus } from '../lib/waterLevels';
+import { isSupabaseConfigured, signInWithEmail, signOutSupabase, type UserProfile } from '../lib/supabase';
 import type { AgentLogEntry } from '../lib/agents';
 
 interface ResponderDashboardProps {
   open: boolean;
   lang: Language;
   role: UserRole;
+  authProfile: UserProfile | null;
+  onAuthChange: () => void;
   reports: FloodReport[];
   stations: RiverStation[];
   inventory: ResourceInventoryItem[];
@@ -55,6 +58,8 @@ export function ResponderDashboard({
   open,
   lang,
   role,
+  authProfile,
+  onAuthChange,
   reports,
   stations,
   inventory,
@@ -75,6 +80,28 @@ export function ResponderDashboard({
   const [tab, setTab] = useState<DashTab>('agents');
   const [selectedTool, setSelectedTool] = useState<string>(MCP_TOOLS[0].name);
   const [toolOutput, setToolOutput] = useState<string>('');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [authError, setAuthError] = useState<string | null>(null);
+  const [authBusy, setAuthBusy] = useState(false);
+
+  const handleLogin = async () => {
+    setAuthBusy(true);
+    setAuthError(null);
+    const res = await signInWithEmail(loginEmail.trim(), loginPassword);
+    setAuthBusy(false);
+    if (!res.ok) {
+      setAuthError(res.error ?? 'Sign-in failed.');
+      return;
+    }
+    setLoginPassword('');
+    onAuthChange();
+  };
+
+  const handleLogout = async () => {
+    await signOutSupabase();
+    onAuthChange();
+  };
 
   if (!open) return null;
 
@@ -135,6 +162,59 @@ export function ResponderDashboard({
         </div>
 
         <div className="panel-body">
+          {/* Live Mode: Responder Login / Session Bar (no role dropdown in live mode) */}
+          {isSupabaseConfigured && (
+            <div className="card card-highlight">
+              {authProfile ? (
+                <div className="row-between">
+                  <div style={{ fontSize: '0.84rem' }}>
+                    Signed in as <strong>{authProfile.displayName}</strong>{' '}
+                    <span className="badge badge-cyan">{authProfile.role.toUpperCase()}</span>
+                  </div>
+                  <button type="button" className="pill-btn" onClick={() => void handleLogout()}>
+                    Sign Out
+                  </button>
+                </div>
+              ) : (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div className="field-label" style={{ marginBottom: 0 }}>
+                    Responder Login (Supabase Auth)
+                  </div>
+                  <div className="choice-grid">
+                    <input
+                      type="email"
+                      className="input"
+                      placeholder="responder@example.com"
+                      value={loginEmail}
+                      onChange={(e) => setLoginEmail(e.target.value)}
+                    />
+                    <input
+                      type="password"
+                      className="input"
+                      placeholder="Password"
+                      value={loginPassword}
+                      onChange={(e) => setLoginPassword(e.target.value)}
+                    />
+                  </div>
+                  {authError && (
+                    <div style={{ fontSize: '0.78rem', color: '#FF3B30', fontWeight: 700 }}>
+                      {authError}
+                    </div>
+                  )}
+                  <button
+                    type="button"
+                    className="cta-btn cta-primary"
+                    style={{ minHeight: 42 }}
+                    disabled={authBusy || !loginEmail || !loginPassword}
+                    onClick={() => void handleLogin()}
+                  >
+                    {authBusy ? 'Signing in...' : 'Sign In as Responder'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {/* KPI Strip */}
           <div className="stat-grid">
             <div className="stat-card">

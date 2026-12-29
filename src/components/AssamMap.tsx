@@ -35,6 +35,9 @@ interface AssamMapProps {
   onConfirmReport: (id: string) => void;
   onDisputeReport: (id: string) => void;
   onQuickReportAt: (lat: number, lng: number) => void;
+  pickLocationMode?: boolean;
+  onPickLocation?: (lat: number, lng: number) => void;
+  onCancelPickLocation?: () => void;
   resetTrigger: number;
   simulateOffline: boolean;
 }
@@ -95,6 +98,9 @@ export function AssamMap({
   onConfirmReport,
   onDisputeReport,
   onQuickReportAt,
+  pickLocationMode = false,
+  onPickLocation,
+  onCancelPickLocation,
   resetTrigger,
   simulateOffline
 }: AssamMapProps) {
@@ -120,8 +126,22 @@ export function AssamMap({
   });
 
   // Store latest callbacks in refs so Leaflet popup buttons always fire fresh handlers
-  const handlersRef = useRef({ onConfirmReport, onDisputeReport, onQuickReportAt, onSelectDistrict });
-  handlersRef.current = { onConfirmReport, onDisputeReport, onQuickReportAt, onSelectDistrict };
+  const handlersRef = useRef({
+    onConfirmReport,
+    onDisputeReport,
+    onQuickReportAt,
+    onSelectDistrict,
+    pickLocationMode,
+    onPickLocation
+  });
+  handlersRef.current = {
+    onConfirmReport,
+    onDisputeReport,
+    onQuickReportAt,
+    onSelectDistrict,
+    pickLocationMode,
+    onPickLocation
+  };
 
   // Initialise Leaflet map once
   useEffect(() => {
@@ -157,6 +177,12 @@ export function AssamMap({
 
     map.on('contextmenu', (e: L.LeafletMouseEvent) => {
       handlersRef.current.onQuickReportAt(e.latlng.lat, e.latlng.lng);
+    });
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      if (handlersRef.current.pickLocationMode && handlersRef.current.onPickLocation) {
+        handlersRef.current.onPickLocation(e.latlng.lat, e.latlng.lng);
+      }
     });
 
     // Global bridge for popup button clicks
@@ -212,6 +238,7 @@ export function AssamMap({
           opacity: 0.95
         });
         fLayer.on('click', () => {
+          if (handlersRef.current.pickLocationMode) return;
           handlersRef.current.onSelectDistrict(norm);
           if ('getBounds' in fLayer && typeof fLayer.getBounds === 'function') {
             map.flyToBounds(fLayer.getBounds(), { padding: [36, 36], duration: 0.75, maxZoom: 12 });
@@ -540,6 +567,33 @@ export function AssamMap({
   return (
     <div className="map-stage">
       <div ref={containerRef} className="leaflet-map-container" aria-label="Assam flood map" />
+
+      {/* Pick Location Mode Banner */}
+      {pickLocationMode && (
+        <div
+          className="callout"
+          style={{
+            position: 'absolute',
+            top: 12,
+            left: '50%',
+            transform: 'translateX(-50%)',
+            zIndex: 820,
+            background: '#000000',
+            display: 'flex',
+            alignItems: 'center',
+            gap: 10,
+            whiteSpace: 'nowrap',
+            maxWidth: '94vw'
+          }}
+        >
+          <strong style={{ color: '#00E5FF' }}>Tap the map to choose exact location</strong>
+          {onCancelPickLocation && (
+            <button type="button" className="pill-btn" style={{ minHeight: 32 }} onClick={onCancelPickLocation}>
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
 
       {/* Top Search & Layer Chips */}
       <div className="map-overlay-top">
