@@ -36,6 +36,12 @@ grant select (
   duplicate_count, created_at, expires_at
 ) on public.reports to anon, authenticated;
 
+-- Explicitly revoke ALL privileges on public views, then grant SELECT only
+revoke all on public.public_reports from anon, authenticated;
+revoke all on public.public_sos_pins from anon, authenticated;
+grant select on public.public_reports to anon, authenticated;
+grant select on public.public_sos_pins to anon, authenticated;
+
 -- Responders can read phone numbers via a dedicated SECURITY DEFINER RPC below
 create or replace function public.responder_get_report_contacts()
 returns table (

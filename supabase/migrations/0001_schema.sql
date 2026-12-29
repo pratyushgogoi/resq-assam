@@ -323,5 +323,8 @@ select
 from public.sos_requests
 where status in ('open', 'assigned');
 
+-- Explicitly lock down views to SELECT only (no insert/update/delete/truncate)
+revoke all on public.public_reports from anon, authenticated;
+revoke all on public.public_sos_pins from anon, authenticated;
 grant select on public.public_reports to anon, authenticated;
 grant select on public.public_sos_pins to anon, authenticated;

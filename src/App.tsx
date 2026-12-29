@@ -61,6 +61,7 @@ import { ReportSheet } from './components/ReportSheet';
 import { RoutePlanner } from './components/RoutePlanner';
 import { SmsSimulatorModal } from './components/SmsSimulatorModal';
 import { ResponderDashboard } from './components/ResponderDashboard';
+import { ResponderLoginScreen } from './components/ResponderLoginScreen';
 
 const STORAGE_KEY_REPORTS = 'resq_reports_v1';
 const STORAGE_KEY_INVENTORY = 'resq_inventory_v1';
@@ -82,6 +83,7 @@ export function App() {
   const [role, setRole] = useState<UserRole>('citizen');
   const [authProfile, setAuthProfile] = useState<UserProfile | null>(null);
   const [authRefreshTick, setAuthRefreshTick] = useState(0);
+  const [loginOpen, setLoginOpen] = useState(false);
   const [startOpen, setStartOpen] = useState<boolean>(true);
   const [scrollToLevelsTrigger, setScrollToLevelsTrigger] = useState<number>(0);
   const [activePanel, setActivePanel] = useState<ActivePanel>('none');
@@ -791,9 +793,14 @@ export function App() {
 
         <div className="status-group">
           {isSupabaseConfigured ? (
-            <span className="badge badge-outline-cyan">
-              {authProfile ? authProfile.role.toUpperCase() : 'CITIZEN'}
-            </span>
+            <button
+              type="button"
+              className="badge badge-outline-cyan"
+              style={{ cursor: 'pointer' }}
+              onClick={() => setLoginOpen(true)}
+            >
+              {authProfile ? `${authProfile.role.toUpperCase()} · ACCOUNT` : 'RESPONDER LOGIN'}
+            </button>
           ) : (
             <>
               <label htmlFor="role-switcher" style={{ opacity: 0.78, fontWeight: 700 }}>
@@ -913,8 +920,14 @@ export function App() {
 
         <button
           type="button"
-          className={`nav-btn ${activePanel === 'dashboard' ? 'active' : ''}`}
-          onClick={() => setActivePanel('dashboard')}
+          className={`nav-btn ${activePanel === 'dashboard' || loginOpen ? 'active' : ''}`}
+          onClick={() => {
+            if (isSupabaseConfigured && authProfile?.role !== 'responder') {
+              setLoginOpen(true);
+            } else {
+              setActivePanel('dashboard');
+            }
+          }}
         >
           <Shield size={20} />
           <span>{t(lang, 'dashboard')}</span>
@@ -997,6 +1010,17 @@ export function App() {
         onRejectPlan={handleRejectPlan}
         onAdjustInventory={handleAdjustInventory}
         onFocusMap={(lat, lng, zoom = 14) => setFocusTarget({ lat, lng, zoom, ts: Date.now() })}
+      />
+
+      <ResponderLoginScreen
+        open={loginOpen}
+        lang={lang}
+        authProfile={authProfile}
+        onClose={() => setLoginOpen(false)}
+        onAuthSuccess={() => {
+          setAuthRefreshTick((t) => t + 1);
+          setLoginOpen(false);
+        }}
       />
 
       {/* Toast Feedback */}
