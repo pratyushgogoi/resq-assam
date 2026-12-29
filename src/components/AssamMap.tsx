@@ -1,0 +1,711 @@
+import { useEffect, useMemo, useRef, useState } from 'react';
+import L from 'leaflet';
+import 'leaflet/dist/leaflet.css';
+import {
+  Search,
+  Crosshair,
+  RotateCcw,
+  X,
+  PlusCircle,
+  AlertTriangle,
+  AlertOctagon,
+  CheckCircle2,
+  Waves,
+  Ban,
+  ShieldCheck
+} from 'lucide-react';
+import type { ComputedRoute, FloodReport, Language, PlaceEntry, ReportType, RoadGraph } from '../types';
+import { t } from '../lib/i18n';
+import { ASSAM_PLACES } from '../data/places';
+import { formatRelativeAge, getReportFreshness, SEVERITY_LABELS } from '../lib/geoUtils';
+import { normalizeDistrictName } from '../lib/districtUtils';
+import { getWaterSeverityStatus, type WaterStatus } from '../lib/waterLevels';
+
+interface AssamMapProps {
+  lang: Language;
+  reports: FloodReport[];
+  geoJsonData: GeoJSON.FeatureCollection | null;
+  selectedDistrict: string | null;
+  onSelectDistrict: (district: string | null) => void;
+  activeRoute: ComputedRoute | null;
+  roadGraph: RoadGraph | null;
+  showRoadGraph: boolean;
+  focusTarget: { lat: number; lng: number; zoom: number; ts: number } | null;
+  onCenterChange: (lat: number, lng: number) => void;
+  onConfirmReport: (id: string) => void;
+  onDisputeReport: (id: string) => void;
+  onQuickReportAt: (lat: number, lng: number) => void;
+  resetTrigger: number;
+  simulateOffline: boolean;
+}
+
+const ASSAM_CENTER: [number, number] = [26.2006, 92.9376];
+const ASSAM_ZOOM = 7;
+
+function escapeHtml(str: string): string {
+  return str
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function pinSvgIcon(type: ReportType, waterStatus?: WaterStatus): string {
+  if (type === 'sos') {
+    return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/></svg>`;
+  }
+  if (type === 'water_level') {
+    if (waterStatus === 'danger') {
+      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="7.86 2 16.14 2 22 7.86 22 16.14 16.14 22 7.86 22 2 16.14 2 7.86 7.86 2"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
+    }
+    if (waterStatus === 'warning') {
+      return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M10.29 3.86 1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/></svg>`;
+    }
+    return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="m9 12 2 2 4-4"/></svg>`;
+  }
+  if (type === 'blocked_road') {
+    return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></svg>`;
+  }
+  return `<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/><path d="m9 12 2 2 4-4"/></svg>`;
+}
+
+function pinShortLabel(r: FloodReport, waterStatus?: WaterStatus): string {
+  if (r.type === 'sos') return `SOS ${r.peopleCount ?? 1}`;
+  if (r.type === 'water_level') {
+    const statusWord = waterStatus ? waterStatus.toUpperCase() : 'WATER';
+    const depth = r.waterSeverity ? SEVERITY_LABELS[r.waterSeverity] : '';
+    return depth ? `${statusWord} · ${depth}` : statusWord;
+  }
+  if (r.type === 'blocked_road') return r.roadBlockedLevel === 'partial' ? 'PARTIAL' : 'BLOCKED';
+  return 'SAFE ZONE';
+}
+
+export function AssamMap({
+  lang,
+  reports,
+  geoJsonData,
+  selectedDistrict,
+  onSelectDistrict,
+  activeRoute,
+  roadGraph,
+  showRoadGraph,
+  focusTarget,
+  onCenterChange,
+  onConfirmReport,
+  onDisputeReport,
+  onQuickReportAt,
+  resetTrigger,
+  simulateOffline
+}: AssamMapProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const mapRef = useRef<L.Map | null>(null);
+  const districtsLayerRef = useRef<L.GeoJSON | null>(null);
+  const pinsLayerRef = useRef<L.LayerGroup | null>(null);
+  const routeLayerRef = useRef<L.LayerGroup | null>(null);
+  const roadGraphLayerRef = useRef<L.LayerGroup | null>(null);
+  const userLocLayerRef = useRef<L.LayerGroup | null>(null);
+  const districtBoundsRef = useRef<Map<string, L.LatLngBounds>>(new Map());
+
+  const [searchQuery, setSearchQuery] = useState('');
+  const [remoteResults, setRemoteResults] = useState<PlaceEntry[]>([]);
+  const [showDropdown, setShowDropdown] = useState(false);
+  const [locating, setLocating] = useState(false);
+  const [locError, setLocError] = useState<string | null>(null);
+  const [visibleTypes, setVisibleTypes] = useState<Record<ReportType, boolean>>({
+    sos: true,
+    water_level: true,
+    blocked_road: true,
+    safe_zone: true
+  });
+
+  // Store latest callbacks in refs so Leaflet popup buttons always fire fresh handlers
+  const handlersRef = useRef({ onConfirmReport, onDisputeReport, onQuickReportAt, onSelectDistrict });
+  handlersRef.current = { onConfirmReport, onDisputeReport, onQuickReportAt, onSelectDistrict };
+
+  // Initialise Leaflet map once
+  useEffect(() => {
+    if (!containerRef.current || mapRef.current) return;
+
+    const map = L.map(containerRef.current, {
+      center: ASSAM_CENTER,
+      zoom: ASSAM_ZOOM,
+      minZoom: 6,
+      maxZoom: 18,
+      zoomControl: false,
+      preferCanvas: true
+    });
+
+    L.control.zoom({ position: 'bottomright' }).addTo(map);
+
+    // Standard OSM tiles — respect provider policy (no bulk offline pre-fetching).
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      attribution: '&copy; OpenStreetMap contributors',
+      maxZoom: 19,
+      crossOrigin: true
+    }).addTo(map);
+
+    roadGraphLayerRef.current = L.layerGroup().addTo(map);
+    pinsLayerRef.current = L.layerGroup().addTo(map);
+    routeLayerRef.current = L.layerGroup().addTo(map);
+    userLocLayerRef.current = L.layerGroup().addTo(map);
+
+    map.on('moveend', () => {
+      const c = map.getCenter();
+      onCenterChange(c.lat, c.lng);
+    });
+
+    map.on('contextmenu', (e: L.LeafletMouseEvent) => {
+      handlersRef.current.onQuickReportAt(e.latlng.lat, e.latlng.lng);
+    });
+
+    // Global bridge for popup button clicks
+    const win = window as unknown as Record<string, unknown>;
+    win.__resqConfirm = (id: string) => handlersRef.current.onConfirmReport(id);
+    win.__resqDispute = (id: string) => handlersRef.current.onDisputeReport(id);
+
+    mapRef.current = map;
+
+    return () => {
+      delete win.__resqConfirm;
+      delete win.__resqDispute;
+      map.remove();
+      mapRef.current = null;
+    };
+  }, []);
+
+  // Render/update Assam district boundaries (GeoJSON passed from App so map & picker stay 100% synced)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !geoJsonData) return;
+
+    if (districtsLayerRef.current) {
+      map.removeLayer(districtsLayerRef.current);
+      districtsLayerRef.current = null;
+    }
+
+    const boundsMap = new Map<string, L.LatLngBounds>();
+    const layer = L.geoJSON(geoJsonData, {
+      style: (feature) => {
+        const raw = String(feature?.properties?.name ?? feature?.properties?.district ?? '');
+        const norm = normalizeDistrictName(raw);
+        const isSelected = selectedDistrict && norm.toLowerCase() === selectedDistrict.toLowerCase();
+        const isPilot = norm === 'Dibrugarh';
+        return {
+          color: isSelected ? '#FFFFFF' : isPilot ? '#00E5FF' : '#00E5FF',
+          weight: isSelected ? 3.5 : isPilot ? 2.5 : 1.5,
+          opacity: isSelected ? 1 : isPilot ? 0.95 : 0.72,
+          fillColor: '#00E5FF',
+          fillOpacity: isSelected ? 0.14 : isPilot ? 0.08 : 0.03,
+          dashArray: isSelected ? undefined : isPilot ? '6 4' : undefined
+        };
+      },
+      onEachFeature: (feature, fLayer) => {
+        const raw = String(feature?.properties?.name ?? feature?.properties?.district ?? 'District');
+        const norm = normalizeDistrictName(raw);
+        if ('getBounds' in fLayer && typeof fLayer.getBounds === 'function') {
+          boundsMap.set(norm.toLowerCase(), fLayer.getBounds());
+        }
+        fLayer.bindTooltip(norm === 'Dibrugarh' ? `${norm} (Pilot)` : norm, {
+          sticky: true,
+          direction: 'top',
+          opacity: 0.95
+        });
+        fLayer.on('click', () => {
+          handlersRef.current.onSelectDistrict(norm);
+          if ('getBounds' in fLayer && typeof fLayer.getBounds === 'function') {
+            map.flyToBounds(fLayer.getBounds(), { padding: [36, 36], duration: 0.75, maxZoom: 12 });
+          }
+        });
+      }
+    }).addTo(map);
+
+    districtsLayerRef.current = layer;
+    districtBoundsRef.current = boundsMap;
+    // Keep district borders beneath pins and route polylines
+    layer.bringToBack();
+  }, [geoJsonData, selectedDistrict]);
+
+  // Reset full Assam view when clicking prominent "Assam Map" button
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || resetTrigger === 0) return;
+    setSearchQuery('');
+    setShowDropdown(false);
+    setRemoteResults([]);
+    map.flyTo(ASSAM_CENTER, ASSAM_ZOOM, { duration: 0.75 });
+  }, [resetTrigger]);
+
+  // Fly to requested focus target (e.g., from dashboard or SMS simulator)
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !focusTarget) return;
+    map.flyTo([focusTarget.lat, focusTarget.lng], focusTarget.zoom, { duration: 0.8 });
+  }, [focusTarget]);
+
+  // Render optional Dibrugarh road graph overlay (great visual proof of local OSM network)
+  useEffect(() => {
+    const group = roadGraphLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!showRoadGraph || !roadGraph) return;
+
+    for (const e of roadGraph.edges) {
+      L.polyline(e.coords, {
+        color: '#00E5FF',
+        weight: e.roadClass === 'primary' ? 2.2 : 1.1,
+        opacity: e.roadClass === 'primary' ? 0.45 : 0.25,
+        interactive: false
+      }).addTo(group);
+    }
+  }, [showRoadGraph, roadGraph]);
+
+  // Render flood/SOS/blocked/safe pins
+  useEffect(() => {
+    const group = pinsLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+
+    const filtered = reports.filter((r) => {
+      if (r.status !== 'active') return false;
+      if (!visibleTypes[r.type]) return false;
+      if (selectedDistrict && r.district.toLowerCase() !== selectedDistrict.toLowerCase()) return false;
+      return true;
+    });
+
+    for (const r of filtered) {
+      const freshness = getReportFreshness(r);
+      if (freshness === 'expired') continue;
+
+      const waterStatus = r.type === 'water_level' ? getWaterSeverityStatus(r.waterSeverity) : undefined;
+      const typeClass =
+        r.type === 'sos'
+          ? 'resq-pin-sos'
+          : r.type === 'water_level'
+            ? `resq-pin-water-${waterStatus}`
+            : r.type === 'blocked_road'
+              ? 'resq-pin-blocked'
+              : 'resq-pin-safe';
+
+      const fadedClass = freshness === 'aging' ? 'resq-pin-faded' : '';
+      const mergedBadge =
+        r.duplicateCount > 0 ? `<span class="resq-pin-merged">+${r.duplicateCount}</span>` : '';
+
+      const icon = L.divIcon({
+        className: 'resq-pin-wrap',
+        iconSize: [0, 0],
+        iconAnchor: [0, 0],
+        html: `<div class="resq-pin ${typeClass} ${fadedClass}">${pinSvgIcon(r.type, waterStatus)}<span>${escapeHtml(
+          pinShortLabel(r, waterStatus)
+        )}</span>${mergedBadge}</div>`
+      });
+
+      const marker = L.marker([r.lat, r.lng], {
+        icon,
+        zIndexOffset: r.type === 'sos' ? 1000 : r.type === 'blocked_road' ? 500 : 200
+      });
+
+      const safeTitle = escapeHtml(r.locationLabel || r.district);
+      const safeNote = escapeHtml(r.note || '');
+      const ageStr = formatRelativeAge(r.createdAt);
+      const photoHtml = r.photoDataUrl
+        ? `<img src="${r.photoDataUrl}" alt="Report photo" class="pin-popup-photo" />`
+        : '';
+      const waterBadgeHtml =
+        waterStatus !== undefined
+          ? `<span class="wl-badge wl-badge-${waterStatus}">${pinSvgIcon('water_level', waterStatus)} ${escapeHtml(
+              t(lang, waterStatus)
+            )}</span>`
+          : '';
+      const titleColorStyle =
+        waterStatus === 'danger'
+          ? 'color:#FF3B30;'
+          : waterStatus === 'warning'
+            ? 'color:#FF9500;'
+            : waterStatus === 'safe'
+              ? 'color:#34C759;'
+              : '';
+      const aiHtml = r.aiFlag
+        ? `<span class="badge badge-outline-cyan">AI: ${escapeHtml(r.aiFlag.replace('_', ' '))}</span>`
+        : '';
+      const urgencyHtml =
+        typeof r.urgencyScore === 'number'
+          ? `<span class="badge badge-cyan">URG ${r.urgencyScore}/100</span>`
+          : '';
+      const agingHtml =
+        freshness === 'aging'
+          ? `<span class="badge badge-outline-white">${escapeHtml(t(lang, 'staleFade'))}</span>`
+          : '';
+
+      const popupHtml = `
+        <div class="pin-popup">
+          <h4 style="${titleColorStyle}">${pinSvgIcon(r.type, waterStatus)} ${escapeHtml(
+            pinShortLabel(r, waterStatus)
+          )} — ${safeTitle}</h4>
+          <div class="pin-popup-meta">
+            ${waterBadgeHtml}
+            <span class="badge badge-outline-white">${escapeHtml(r.district)}</span>
+            <span class="badge badge-outline-cyan">${escapeHtml(ageStr)}</span>
+            <span class="badge badge-outline-white">${escapeHtml(r.source.toUpperCase())}</span>
+            ${r.duplicateCount > 0 ? `<span class="badge badge-cyan">+${r.duplicateCount} ${escapeHtml(t(lang, 'mergedReports'))}</span>` : ''}
+            ${urgencyHtml}
+            ${aiHtml}
+            ${agingHtml}
+          </div>
+          ${photoHtml}
+          <p>${safeNote}</p>
+          <p style="opacity:.78;font-size:11px;">GPS: ${r.lat.toFixed(4)}, ${r.lng.toFixed(4)} · ✓ ${r.confirmations} · ✗ ${r.disputes}</p>
+          <div class="pin-popup-actions">
+            <button type="button" onclick="window.__resqConfirm && window.__resqConfirm('${escapeHtml(r.id)}')">✓ ${escapeHtml(t(lang, 'confirm'))}</button>
+            <button type="button" onclick="window.__resqDispute && window.__resqDispute('${escapeHtml(r.id)}')">✗ ${escapeHtml(t(lang, 'dispute'))}</button>
+          </div>
+        </div>
+      `;
+
+      marker.bindPopup(popupHtml, {
+        maxWidth: 290,
+        autoPan: true,
+        autoPanPaddingTopLeft: [18, 126],
+        autoPanPaddingBottomRight: [18, 52]
+      });
+      marker.addTo(group);
+    }
+  }, [reports, visibleTypes, selectedDistrict, lang]);
+
+  // Render active A* relief route polyline + numbered stop pins
+  useEffect(() => {
+    const group = routeLayerRef.current;
+    const map = mapRef.current;
+    if (!group || !map) return;
+    group.clearLayers();
+    if (!activeRoute || activeRoute.polyline.length < 2) return;
+
+    // Outer black halo for razor contrast against tiles
+    L.polyline(activeRoute.polyline, {
+      color: '#000000',
+      weight: 9,
+      opacity: 0.92,
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(group);
+
+    // Inner bright cyan dashed advisory route line
+    const mainLine = L.polyline(activeRoute.polyline, {
+      color: '#00E5FF',
+      weight: 4.5,
+      opacity: 1,
+      dashArray: '10 6',
+      lineCap: 'round',
+      lineJoin: 'round'
+    }).addTo(group);
+
+    // Depot marker
+    const depot = activeRoute.polyline[0];
+    L.marker(depot, {
+      icon: L.divIcon({
+        className: 'resq-pin-wrap',
+        iconSize: [0, 0],
+        html: `<div class="resq-pin resq-pin-depot">DEPOT</div>`
+      }),
+      zIndexOffset: 1200
+    }).addTo(group);
+
+    // Numbered priority stop badges
+    activeRoute.stopsOrder.forEach((s, idx) => {
+      L.marker([s.lat, s.lng], {
+        icon: L.divIcon({
+          className: 'resq-pin-wrap',
+          iconSize: [0, 0],
+          html: `<div class="resq-pin resq-pin-sos">STOP ${idx + 1}${s.peopleCount ? ` (${s.peopleCount})` : ''}</div>`
+        }),
+        zIndexOffset: 1300
+      }).addTo(group);
+    });
+
+    map.fitBounds(mainLine.getBounds(), {
+      paddingTopLeft: [48, 128],
+      paddingBottomRight: [48, 72],
+      maxZoom: 15
+    });
+  }, [activeRoute]);
+
+  // Search local Assam places immediately
+  const localMatches = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    if (!q) return ASSAM_PLACES.slice(0, 8);
+    return ASSAM_PLACES.filter(
+      (p) =>
+        p.name.toLowerCase().includes(q) ||
+        (p.nameAs && p.nameAs.toLowerCase().includes(q)) ||
+        p.district.toLowerCase().includes(q) ||
+        p.type.toLowerCase().includes(q)
+    ).slice(0, 8);
+  }, [searchQuery]);
+
+  // Optional online Nominatim lookup scoped to Assam bbox when typing 3+ chars
+  useEffect(() => {
+    const q = searchQuery.trim();
+    if (q.length < 3 || simulateOffline || !navigator.onLine) {
+      setRemoteResults([]);
+      return;
+    }
+    const timer = setTimeout(async () => {
+      try {
+        const url = `https://nominatim.openstreetmap.org/search?format=json&limit=4&bounded=1&viewbox=89.6,28.2,96.1,24.1&q=${encodeURIComponent(
+          q + ' Assam'
+        )}`;
+        const res = await fetch(url);
+        if (!res.ok) return;
+        const rows = (await res.json()) as { display_name: string; lat: string; lon: string; type: string }[];
+        setRemoteResults(
+          rows.map((r) => ({
+            name: r.display_name.split(',').slice(0, 2).join(', '),
+            type: 'landmark',
+            district: 'Assam',
+            lat: Number.parseFloat(r.lat),
+            lng: Number.parseFloat(r.lon),
+            zoom: 14
+          }))
+        );
+      } catch {
+        setRemoteResults([]);
+      }
+    }, 450);
+    return () => clearTimeout(timer);
+  }, [searchQuery, simulateOffline]);
+
+  const handleSelectPlace = (place: PlaceEntry) => {
+    const map = mapRef.current;
+    setShowDropdown(false);
+    setSearchQuery(place.name);
+    if (place.type === 'district') {
+      onSelectDistrict(place.district);
+      const bounds = districtBoundsRef.current.get(place.district.toLowerCase());
+      if (map && bounds) {
+        map.flyToBounds(bounds, { padding: [36, 36], duration: 0.75, maxZoom: 12 });
+        return;
+      }
+    }
+    map?.flyTo([place.lat, place.lng], place.zoom, { duration: 0.75 });
+  };
+
+  const handleLocateMe = () => {
+    if (!navigator.geolocation) {
+      setLocError('Geolocation not supported by this browser.');
+      return;
+    }
+    setLocating(true);
+    setLocError(null);
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        setLocating(false);
+        const { latitude, longitude, accuracy } = pos.coords;
+        const map = mapRef.current;
+        const grp = userLocLayerRef.current;
+        if (map && grp) {
+          grp.clearLayers();
+          L.circle([latitude, longitude], {
+            radius: Math.min(accuracy, 400),
+            color: '#00E5FF',
+            weight: 2,
+            fillColor: '#00E5FF',
+            fillOpacity: 0.14
+          }).addTo(grp);
+          L.marker([latitude, longitude], {
+            icon: L.divIcon({
+              className: 'resq-pin-wrap',
+              iconSize: [0, 0],
+              html: `<div class="resq-pin resq-pin-safe">YOU</div>`
+            })
+          }).addTo(grp);
+          map.flyTo([latitude, longitude], 14, { duration: 0.8 });
+        }
+      },
+      () => {
+        setLocating(false);
+        // Smooth pilot fallback notice
+        setLocError('GPS denied/unavailable — tap Search or Dibrugarh to navigate.');
+        setTimeout(() => setLocError(null), 4000);
+      },
+      { enableHighAccuracy: true, timeout: 8000 }
+    );
+  };
+
+  const toggleType = (type: ReportType) => {
+    setVisibleTypes((prev) => ({ ...prev, [type]: !prev[type] }));
+  };
+
+  const combinedResults = [...localMatches, ...remoteResults.filter((rr) => !localMatches.some((lm) => lm.name === rr.name))];
+
+  return (
+    <div className="map-stage">
+      <div ref={containerRef} className="leaflet-map-container" aria-label="Assam flood map" />
+
+      {/* Top Search & Layer Chips */}
+      <div className="map-overlay-top">
+        <div className="search-box">
+          <Search size={18} color="#00E5FF" />
+          <input
+            type="text"
+            value={searchQuery}
+            placeholder={t(lang, 'searchPlaceholder')}
+            aria-label={t(lang, 'searchPlaceholder')}
+            onFocus={() => setShowDropdown(true)}
+            onChange={(e) => {
+              setSearchQuery(e.target.value);
+              setShowDropdown(true);
+            }}
+          />
+          {searchQuery && (
+            <button
+              type="button"
+              onClick={() => {
+                setSearchQuery('');
+                setRemoteResults([]);
+              }}
+              style={{ background: 'transparent', border: 'none', color: '#FFFFFF', padding: 4 }}
+              aria-label="Clear search"
+            >
+              <X size={16} />
+            </button>
+          )}
+        </div>
+
+        {showDropdown && (
+          <ul className="search-results" role="listbox">
+            {combinedResults.map((place, idx) => (
+              <li key={`${place.name}-${idx}`}>
+                <button type="button" onClick={() => handleSelectPlace(place)}>
+                  <span>
+                    {lang === 'as' && place.nameAs ? `${place.nameAs} (${place.name})` : place.name}
+                  </span>
+                  <span className="badge badge-outline-cyan">{place.type}</span>
+                </button>
+              </li>
+            ))}
+            <li>
+              <button
+                type="button"
+                onClick={() => setShowDropdown(false)}
+                style={{ justifyContent: 'center', opacity: 0.75 }}
+              >
+                {t(lang, 'close')}
+              </button>
+            </li>
+          </ul>
+        )}
+
+        <div className="layer-chips" role="group" aria-label="Map layers">
+          <button
+            type="button"
+            className={`chip ${visibleTypes.sos ? 'active' : ''}`}
+            onClick={() => toggleType('sos')}
+          >
+            <AlertTriangle size={13} /> {t(lang, 'sosShort')}
+          </button>
+          <button
+            type="button"
+            className={`chip ${visibleTypes.water_level ? 'active' : ''}`}
+            onClick={() => toggleType('water_level')}
+          >
+            <Waves size={13} /> {t(lang, 'typeWater')}
+          </button>
+          <button
+            type="button"
+            className={`chip ${visibleTypes.blocked_road ? 'active' : ''}`}
+            onClick={() => toggleType('blocked_road')}
+          >
+            <Ban size={13} /> {t(lang, 'typeBlocked')}
+          </button>
+          <button
+            type="button"
+            className={`chip ${visibleTypes.safe_zone ? 'active' : ''}`}
+            onClick={() => toggleType('safe_zone')}
+          >
+            <ShieldCheck size={13} /> {t(lang, 'typeSafe')}
+          </button>
+        </div>
+
+        {locError && (
+          <div className="callout" style={{ padding: '6px 10px', fontSize: '0.78rem' }}>
+            {locError}
+          </div>
+        )}
+      </div>
+
+      {/* Small Water Level Status Legend on Map (colour + icon + text label) */}
+      <div className="map-wl-legend" aria-label="Water level status legend">
+        <div className="map-wl-legend-title">{t(lang, 'waterLegend')}</div>
+        <div className="map-wl-legend-item status-danger">
+          <AlertOctagon size={13} aria-hidden="true" />
+          <span>{t(lang, 'danger')}</span>
+        </div>
+        <div className="map-wl-legend-item status-warning">
+          <AlertTriangle size={13} aria-hidden="true" />
+          <span>{t(lang, 'warning')}</span>
+        </div>
+        <div className="map-wl-legend-item status-safe">
+          <CheckCircle2 size={13} aria-hidden="true" />
+          <span>{t(lang, 'safe')}</span>
+        </div>
+      </div>
+
+      {/* Active District Pill (bottom-left) */}
+      <div className="district-pill">
+        <span>
+          {selectedDistrict ? `${selectedDistrict}` : t(lang, 'allDistricts')} ·{' '}
+          <span style={{ color: '#00E5FF' }}>
+            {
+              reports.filter(
+                (r) =>
+                  r.status === 'active' &&
+                  getReportFreshness(r) !== 'expired' &&
+                  (!selectedDistrict || r.district.toLowerCase() === selectedDistrict.toLowerCase())
+              ).length
+            }
+          </span>
+        </span>
+        {selectedDistrict && (
+          <button
+            type="button"
+            className="pill-btn"
+            style={{ minHeight: 28, padding: '0 8px', fontSize: '0.7rem' }}
+            onClick={() => {
+              onSelectDistrict(null);
+              mapRef.current?.flyTo(ASSAM_CENTER, ASSAM_ZOOM, { duration: 0.7 });
+            }}
+          >
+            <RotateCcw size={12} /> {t(lang, 'resetView')}
+          </button>
+        )}
+      </div>
+
+      {/* Floating Right Controls (My Location + Quick Pin Drop) */}
+      <div className="map-overlay-right" style={{ bottom: 108 }}>
+        <button
+          type="button"
+          className="fab-btn"
+          onClick={handleLocateMe}
+          title={t(lang, 'myLocation')}
+          aria-label={t(lang, 'myLocation')}
+        >
+          <Crosshair size={20} />
+          <span className="hide-xs">{locating ? t(lang, 'locating') : t(lang, 'myLocation')}</span>
+        </button>
+        <button
+          type="button"
+          className="fab-btn fab-btn-white"
+          onClick={() => {
+            const c = mapRef.current?.getCenter();
+            onQuickReportAt(c?.lat ?? 27.4728, c?.lng ?? 94.912);
+          }}
+          title={t(lang, 'report')}
+          aria-label={t(lang, 'report')}
+        >
+          <PlusCircle size={20} />
+          <span className="hide-xs">{t(lang, 'report')}</span>
+        </button>
+      </div>
+    </div>
+  );
+}

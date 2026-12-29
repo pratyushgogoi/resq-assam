@@ -1,0 +1,506 @@
+import { useState, type ChangeEvent } from 'react';
+import {
+  X,
+  Waves,
+  Ban,
+  ShieldCheck,
+  AlertTriangle,
+  AlertOctagon,
+  CheckCircle2,
+  MapPin,
+  Camera,
+  MessageSquare,
+  Copy,
+  Send
+} from 'lucide-react';
+import type { FloodReport, Language, ReportType, UserRole, WaterSeverity } from '../types';
+import { t } from '../lib/i18n';
+import { buildSmsUri, encodeSmsCode } from '../lib/smsProtocol';
+import { getWaterSeverityStatus } from '../lib/waterLevels';
+import { findDistrictByLatLng, normalizeDistrictName } from '../lib/districtUtils';
+import { isSupabaseConfigured, uploadReportPhoto } from '../lib/supabase';
+import { DistrictPicker } from './DistrictPicker';
+
+interface ReportSheetProps {
+  open: boolean;
+  lang: Language;
+  role: UserRole;
+  defaultType: ReportType;
+  defaultLat: number;
+  defaultLng: number;
+  defaultDistrict: string;
+  districtsGeoJson: GeoJSON.FeatureCollection | null;
+  isOffline: boolean;
+  onClose: () => void;
+  onSubmit: (report: FloodReport) => void;
+  onOpenSmsSim: (prefill: string) => void;
+}
+
+export function ReportSheet({
+  open,
+  lang,
+  role,
+  defaultType,
+  defaultLat,
+  defaultLng,
+  defaultDistrict,
+  districtsGeoJson,
+  isOffline,
+  onClose,
+  onSubmit,
+  onOpenSmsSim
+}: ReportSheetProps) {
+  const [type, setType] = useState<ReportType>(defaultType);
+  const [waterSeverity, setWaterSeverity] = useState<WaterSeverity>('waist');
+  const [roadBlockedLevel, setRoadBlockedLevel] = useState<'partial' | 'full'>('full');
+  const [peopleCount, setPeopleCount] = useState<number>(4);
+  const [lat, setLat] = useState<number>(defaultLat);
+  const [lng, setLng] = useState<number>(defaultLng);
+  const [district, setDistrict] = useState<string>(normalizeDistrictName(defaultDistrict || 'Dibrugarh'));
+  const [locationLabel, setLocationLabel] = useState<string>('');
+  const [note, setNote] = useState<string>('');
+  const [phoneNumber, setPhoneNumber] = useState<string>('');
+  const [contactName, setContactName] = useState<string>('');
+  const [medicalNeeds, setMedicalNeeds] = useState<string>('');
+  const [photoFile, setPhotoFile] = useState<File | null>(null);
+  const [photoDataUrl, setPhotoDataUrl] = useState<string | undefined>(undefined);
+  const [uploading, setUploading] = useState(false);
+  const [gpsStatus, setGpsStatus] = useState<string>('');
+  const [copied, setCopied] = useState(false);
+
+  if (!open) return null;
+
+  const smsCode = encodeSmsCode({
+    type,
+    waterSeverity,
+    roadBlockedLevel,
+    peopleCount,
+    lat,
+    lng,
+    note
+  });
+
+  const handlePhoto = (e: ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    setPhotoFile(file);
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === 'string') {
+        setPhotoDataUrl(reader.result);
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleUseGps = () => {
+    if (!navigator.geolocation) {
+      setGpsStatus('GPS unavailable');
+      return;
+    }
+    setGpsStatus('Fetching GPS...');
+    navigator.geolocation.getCurrentPosition(
+      (pos) => {
+        const nextLat = Number(pos.coords.latitude.toFixed(5));
+        const nextLng = Number(pos.coords.longitude.toFixed(5));
+        setLat(nextLat);
+        setLng(nextLng);
+        const detected = findDistrictByLatLng(districtsGeoJson, nextLat, nextLng);
+        if (detected) {
+          setDistrict(detected);
+          setGpsStatus(`GPS locked · ${detected}`);
+        } else {
+          setGpsStatus('GPS locked');
+        }
+      },
+      () => setGpsStatus('GPS denied — using selected map coords')
+    );
+  };
+
+  const handleCopySms = async () => {
+    try {
+      await navigator.clipboard.writeText(smsCode);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1800);
+    } catch {
+      // Clipboard fallback omitted
+    }
+  };
+
+  const handleSubmit = async () => {
+    const now = new Date();
+    const reportId = `${type === 'sos' ? 'sos' : 'rep'}-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    let photoPath: string | undefined;
+    let finalPhotoUrl = photoDataUrl;
+
+    if (photoFile && isSupabaseConfigured && !isOffline) {
+      setUploading(true);
+      const uploaded = await uploadReportPhoto(photoFile, reportId);
+      setUploading(false);
+      if (uploaded) {
+        photoPath = uploaded.path;
+        finalPhotoUrl = uploaded.publicUrl;
+      }
+    }
+
+    const report: FloodReport = {
+      id: reportId,
+      type,
+      waterSeverity: type === 'water_level' ? waterSeverity : undefined,
+      roadBlockedLevel: type === 'blocked_road' ? roadBlockedLevel : undefined,
+      peopleCount: type === 'sos' || type === 'safe_zone' ? peopleCount : undefined,
+      contactName: type === 'sos' && contactName.trim() ? contactName.trim() : undefined,
+      phoneNumber: phoneNumber.trim() || undefined,
+      medicalNeeds: type === 'sos' && medicalNeeds.trim() ? medicalNeeds.trim() : undefined,
+      note:
+        note.trim() ||
+        (type === 'sos'
+          ? `SOS request for ${peopleCount} people`
+          : type === 'water_level'
+            ? `Water level reported: ${waterSeverity.replace('_', ' ')}`
+            : type === 'blocked_road'
+              ? `Road ${roadBlockedLevel} blocked`
+              : `Safe zone open (capacity ${peopleCount})`),
+      lat,
+      lng,
+      district: district || 'Dibrugarh',
+      locationLabel: locationLabel.trim() || `${district || 'Dibrugarh'} (${lat.toFixed(3)}, ${lng.toFixed(3)})`,
+      photoPath,
+      photoDataUrl: finalPhotoUrl,
+      createdAt: now.toISOString(),
+      expiresAt: new Date(now.getTime() + (type === 'safe_zone' ? 48 : 18) * 3600 * 1000).toISOString(),
+      confirmations: 1,
+      disputes: 0,
+      duplicateCount: 0,
+      source: isOffline ? 'offline_sync' : 'app',
+      status: 'active',
+      reporterRole: role,
+      synced: !isOffline
+    };
+    onSubmit(report);
+    onClose();
+  };
+
+  return (
+    <div className="panel-backdrop" role="dialog" aria-modal="true" aria-label={t(lang, 'report')}>
+      <div className="panel-sheet">
+        <div className="panel-header">
+          <h3>
+            <MapPin size={20} /> {type === 'sos' ? t(lang, 'needHelp') : t(lang, 'report')}
+          </h3>
+          <button type="button" className="icon-close-btn" onClick={onClose} aria-label={t(lang, 'close')}>
+            <X size={20} />
+          </button>
+        </div>
+
+        <div className="panel-body">
+          {/* Type Selector */}
+          <div>
+            <span className="field-label">Pin Type</span>
+            <div className="choice-grid">
+              <button
+                type="button"
+                className={`choice-btn ${type === 'water_level' ? 'selected' : ''}`}
+                onClick={() => setType('water_level')}
+              >
+                <Waves size={18} /> {t(lang, 'typeWater')}
+              </button>
+              <button
+                type="button"
+                className={`choice-btn ${type === 'blocked_road' ? 'selected' : ''}`}
+                onClick={() => setType('blocked_road')}
+              >
+                <Ban size={18} /> {t(lang, 'typeBlocked')}
+              </button>
+              <button
+                type="button"
+                className={`choice-btn ${type === 'safe_zone' ? 'selected' : ''}`}
+                onClick={() => setType('safe_zone')}
+              >
+                <ShieldCheck size={18} /> {t(lang, 'typeSafe')}
+              </button>
+              <button
+                type="button"
+                className={`choice-btn ${type === 'sos' ? 'selected' : ''}`}
+                onClick={() => setType('sos')}
+              >
+                <AlertTriangle size={18} /> {t(lang, 'typeSos')}
+              </button>
+            </div>
+          </div>
+
+          {/* Conditional Fields */}
+          {type === 'water_level' && (
+            <div>
+              <span className="field-label">Water Depth</span>
+              <div className="choice-grid-4">
+                {(
+                  [
+                    ['ankle', 'sevAnkle'],
+                    ['knee', 'sevKnee'],
+                    ['waist', 'sevWaist'],
+                    ['above_head', 'sevAboveHead']
+                  ] as [WaterSeverity, string][]
+                ).map(([key, labelKey]) => {
+                  const wlStatus = getWaterSeverityStatus(key);
+                  return (
+                    <button
+                      key={key}
+                      type="button"
+                      className={`choice-btn ${waterSeverity === key ? 'selected' : ''}`}
+                      onClick={() => setWaterSeverity(key)}
+                    >
+                      <span>{t(lang, labelKey)}</span>
+                      <span className={`wl-badge wl-badge-${wlStatus}`} style={{ fontSize: '0.62rem', padding: '1px 6px' }}>
+                        {wlStatus === 'danger' && <AlertOctagon size={10} aria-hidden="true" />}
+                        {wlStatus === 'warning' && <AlertTriangle size={10} aria-hidden="true" />}
+                        {wlStatus === 'safe' && <CheckCircle2 size={10} aria-hidden="true" />}
+                        {t(lang, wlStatus)}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {type === 'blocked_road' && (
+            <div>
+              <span className="field-label">Blockage Severity</span>
+              <div className="choice-grid">
+                <button
+                  type="button"
+                  className={`choice-btn ${roadBlockedLevel === 'partial' ? 'selected' : ''}`}
+                  onClick={() => setRoadBlockedLevel('partial')}
+                >
+                  {t(lang, 'blockedPartial')}
+                </button>
+                <button
+                  type="button"
+                  className={`choice-btn ${roadBlockedLevel === 'full' ? 'selected' : ''}`}
+                  onClick={() => setRoadBlockedLevel('full')}
+                >
+                  {t(lang, 'blockedFull')}
+                </button>
+              </div>
+            </div>
+          )}
+
+          {(type === 'sos' || type === 'safe_zone') && (
+            <div>
+              <label className="field-label" htmlFor="people-count">
+                {t(lang, 'peopleCount')}
+              </label>
+              <input
+                id="people-count"
+                type="number"
+                min={1}
+                max={2000}
+                value={peopleCount}
+                onChange={(e) => setPeopleCount(Math.max(1, Number(e.target.value) || 1))}
+                className="input"
+              />
+            </div>
+          )}
+
+          {/* Location & GPS */}
+          <div className="choice-grid">
+            <div>
+              <label className="field-label" htmlFor="rep-lat">
+                Latitude
+              </label>
+              <input
+                id="rep-lat"
+                type="number"
+                step="0.0001"
+                value={lat}
+                onChange={(e) => setLat(Number(e.target.value))}
+                className="input"
+              />
+            </div>
+            <div>
+              <label className="field-label" htmlFor="rep-lng">
+                Longitude
+              </label>
+              <input
+                id="rep-lng"
+                type="number"
+                step="0.0001"
+                value={lng}
+                onChange={(e) => setLng(Number(e.target.value))}
+                className="input"
+              />
+            </div>
+          </div>
+
+          <div className="row-between">
+            <button type="button" className="pill-btn pill-btn-cyan" onClick={handleUseGps}>
+              <MapPin size={15} /> {t(lang, 'useGps')}
+            </button>
+            <span style={{ fontSize: '0.78rem', opacity: 0.85 }}>{gpsStatus || `District: ${district}`}</span>
+          </div>
+
+          <div className="choice-grid">
+            <DistrictPicker
+              id="rep-dist"
+              label={t(lang, 'district')}
+              value={district}
+              lang={lang}
+              districtsGeoJson={districtsGeoJson}
+              onChange={(picked, coords) => {
+                setDistrict(picked);
+                if (coords) {
+                  setLat(coords.lat);
+                  setLng(coords.lng);
+                  setGpsStatus(`GPS locked · ${picked}`);
+                }
+              }}
+            />
+            <div>
+              <label className="field-label" htmlFor="rep-lbl">
+                Landmark / Area
+              </label>
+              <input
+                id="rep-lbl"
+                type="text"
+                value={locationLabel}
+                placeholder="e.g. Graham Bazar"
+                onChange={(e) => setLocationLabel(e.target.value)}
+                className="input"
+              />
+            </div>
+          </div>
+
+          {/* Private Contact Info (visible ONLY to responders via RLS) */}
+          <div className="choice-grid">
+            <div>
+              <label className="field-label" htmlFor="rep-phone">
+                Phone (Responder-only)
+              </label>
+              <input
+                id="rep-phone"
+                type="tel"
+                value={phoneNumber}
+                placeholder="+91 98640 XXXXX"
+                onChange={(e) => setPhoneNumber(e.target.value)}
+                className="input"
+              />
+            </div>
+            {type === 'sos' && (
+              <div>
+                <label className="field-label" htmlFor="rep-contact-name">
+                  Contact Name (Private)
+                </label>
+                <input
+                  id="rep-contact-name"
+                  type="text"
+                  value={contactName}
+                  placeholder="Optional name"
+                  onChange={(e) => setContactName(e.target.value)}
+                  className="input"
+                />
+              </div>
+            )}
+          </div>
+
+          {type === 'sos' && (
+            <div>
+              <label className="field-label" htmlFor="rep-medical">
+                Medical Needs (Responder-only)
+              </label>
+              <input
+                id="rep-medical"
+                type="text"
+                value={medicalNeeds}
+                placeholder="Insulin, elderly, infants, oxygen..."
+                onChange={(e) => setMedicalNeeds(e.target.value)}
+                className="input"
+              />
+            </div>
+          )}
+
+          {/* Note */}
+          <div>
+            <label className="field-label" htmlFor="rep-note">
+              Details
+            </label>
+            <textarea
+              id="rep-note"
+              value={note}
+              placeholder={t(lang, 'notePlaceholder')}
+              onChange={(e) => setNote(e.target.value)}
+              className="textarea"
+            />
+          </div>
+
+          {/* Optional Photo */}
+          <div>
+            <span className="field-label">{t(lang, 'optionalPhoto')}</span>
+            <label className="pill-btn" style={{ display: 'inline-flex', width: 'fit-content' }}>
+              <Camera size={16} /> {photoDataUrl ? 'Photo Attached' : t(lang, 'attachPhoto')}
+              <input type="file" accept="image/*" onChange={handlePhoto} style={{ display: 'none' }} />
+            </label>
+            {photoDataUrl && (
+              <img
+                src={photoDataUrl}
+                alt="Preview"
+                style={{
+                  display: 'block',
+                  marginTop: 8,
+                  maxHeight: 130,
+                  borderRadius: 10,
+                  border: '2px solid #00E5FF'
+                }}
+              />
+            )}
+          </div>
+
+          {/* Primary Submit */}
+          <button
+            type="button"
+            className="cta-btn cta-primary"
+            disabled={uploading}
+            onClick={() => void handleSubmit()}
+            style={{ width: '100%' }}
+          >
+            <Send size={18} />{' '}
+            {uploading
+              ? 'Uploading Photo...'
+              : isOffline
+                ? 'Queue Offline (IndexedDB)'
+                : t(lang, 'submitReport')}
+          </button>
+
+          {/* Offline SMS Fallback Box */}
+          <div className="callout">
+            <div className="row-between" style={{ marginBottom: 6 }}>
+              <strong style={{ color: '#00E5FF', display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                <MessageSquare size={15} /> {t(lang, 'smsFallbackTitle')}
+              </strong>
+              {isOffline && <span className="badge badge-cyan">OFFLINE</span>}
+            </div>
+            <div className="code-block">{smsCode}</div>
+            <div className="row-gap" style={{ marginTop: 8 }}>
+              <a href={buildSmsUri(smsCode)} className="pill-btn pill-btn-cyan" style={{ textDecoration: 'none' }}>
+                <MessageSquare size={14} /> {t(lang, 'openSmsApp')}
+              </a>
+              <button type="button" className="pill-btn" onClick={handleCopySms}>
+                <Copy size={14} /> {copied ? 'Copied!' : t(lang, 'copyCode')}
+              </button>
+              <button
+                type="button"
+                className="pill-btn"
+                onClick={() => {
+                  onClose();
+                  onOpenSmsSim(smsCode);
+                }}
+              >
+                Test in Simulator
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

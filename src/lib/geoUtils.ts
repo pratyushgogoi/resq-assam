@@ -1,0 +1,135 @@
+import type { FloodReport, WaterSeverity } from '../types';
+
+export function haversineMeters(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const R = 6371000;
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) ** 2 +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
+
+/** Minimum distance in meters from point (lat,lng) to polyline segment AB */
+export function pointToSegmentMeters(
+  pLat: number,
+  pLng: number,
+  aLat: number,
+  aLng: number,
+  bLat: number,
+  bLng: number
+): number {
+  const cosLat = Math.cos(((aLat + bLat) / 2) * (Math.PI / 180));
+  const px = pLng * 111320 * cosLat;
+  const py = pLat * 110540;
+  const ax = aLng * 111320 * cosLat;
+  const ay = aLat * 110540;
+  const bx = bLng * 111320 * cosLat;
+  const by = bLat * 110540;
+
+  const dx = bx - ax;
+  const dy = by - ay;
+  const lenSq = dx * dx + dy * dy;
+  let t = 0;
+  if (lenSq > 0) {
+    t = Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / lenSq));
+  }
+  const projX = ax + t * dx;
+  const projY = ay + t * dy;
+  return Math.hypot(px - projX, py - projY);
+}
+
+export function getReportAgeHours(isoDate: string): number {
+  const ms = Date.now() - new Date(isoDate).getTime();
+  return Math.max(0, ms / (1000 * 60 * 60));
+}
+
+export function formatRelativeAge(isoDate: string): string {
+  const mins = Math.max(0, Math.round((Date.now() - new Date(isoDate).getTime()) / 60000));
+  if (mins < 1) return 'just now';
+  if (mins < 60) return `${mins}m ago`;
+  const hrs = Math.round(mins / 60);
+  if (hrs < 48) return `${hrs}h ago`;
+  return `${Math.round(hrs / 24)}d ago`;
+}
+
+/**
+ * Returns visual freshness tier for fading/expiring old crowd-sourced reports.
+ */
+export function getReportFreshness(report: FloodReport): 'fresh' | 'aging' | 'expired' {
+  if (report.status === 'expired') return 'expired';
+  const now = Date.now();
+  const expiresMs = new Date(report.expiresAt).getTime();
+  if (now >= expiresMs) return 'expired';
+  const ageHrs = getReportAgeHours(report.createdAt);
+  if (ageHrs >= 10) return 'aging';
+  return 'fresh';
+}
+
+export const SEVERITY_RANK: Record<WaterSeverity, number> = {
+  ankle: 1,
+  knee: 2,
+  waist: 3,
+  above_head: 4
+};
+
+export const SEVERITY_LABELS: Record<WaterSeverity, string> = {
+  ankle: 'ANKLE',
+  knee: 'KNEE',
+  waist: 'WAIST',
+  above_head: 'ABOVE HEAD'
+};
+
+/**
+ * Merges a newly incoming report into an existing nearby active report of the same type
+ * (within radiusMeters, default 180m) so duplicates collapse cleanly into one pin.
+ */
+export function mergeOrAppendReport(
+  existing: FloodReport[],
+  incoming: FloodReport,
+  radiusMeters = 180
+): { reports: FloodReport[]; mergedIntoId: string | null } {
+  const matchIndex = existing.findIndex((r) => {
+    if (r.status !== 'active') return false;
+    if (r.type !== incoming.type) return false;
+    const dist = haversineMeters(r.lat, r.lng, incoming.lat, incoming.lng);
+    return dist <= radiusMeters;
+  });
+
+  if (matchIndex === -1) {
+    return { reports: [incoming, ...existing], mergedIntoId: null };
+  }
+
+  const target = existing[matchIndex];
+  const mergedPeople =
+    incoming.type === 'sos'
+      ? Math.max(target.peopleCount ?? 0, incoming.peopleCount ?? 0)
+      : target.peopleCount ?? incoming.peopleCount;
+
+  let mergedSeverity = target.waterSeverity;
+  if (incoming.type === 'water_level' && incoming.waterSeverity) {
+    if (!target.waterSeverity || SEVERITY_RANK[incoming.waterSeverity] >= SEVERITY_RANK[target.waterSeverity]) {
+      mergedSeverity = incoming.waterSeverity;
+    }
+  }
+
+  const updated: FloodReport = {
+    ...target,
+    waterSeverity: mergedSeverity,
+    peopleCount: mergedPeople,
+    confirmations: target.confirmations + 1,
+    duplicateCount: (target.duplicateCount || 0) + 1,
+    mergedIds: [...(target.mergedIds || []), incoming.id],
+    // Refresh timestamp slightly so confirmed reports stay fresh longer
+    createdAt: new Date().toISOString(),
+    expiresAt: new Date(Date.now() + 18 * 3600 * 1000).toISOString(),
+    note: incoming.note && !target.note.includes(incoming.note)
+      ? `${target.note} | ${incoming.note}`
+      : target.note
+  };
+
+  const next = [...existing];
+  next[matchIndex] = updated;
+  return { reports: next, mergedIntoId: target.id };
+}
