@@ -25,6 +25,7 @@ interface AssamMapProps {
   lang: Language;
   reports: FloodReport[];
   geoJsonData: GeoJSON.FeatureCollection | null;
+  riversGeoJson?: GeoJSON.FeatureCollection | null;
   selectedDistrict: string | null;
   onSelectDistrict: (district: string | null) => void;
   activeRoute: ComputedRoute | null;
@@ -88,6 +89,7 @@ export function AssamMap({
   lang,
   reports,
   geoJsonData,
+  riversGeoJson = null,
   selectedDistrict,
   onSelectDistrict,
   activeRoute,
@@ -107,6 +109,8 @@ export function AssamMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const districtsLayerRef = useRef<L.GeoJSON | null>(null);
+  const riversLayerRef = useRef<L.GeoJSON | null>(null);
+  const riverLabelsLayerRef = useRef<L.LayerGroup | null>(null);
   const pinsLayerRef = useRef<L.LayerGroup | null>(null);
   const routeLayerRef = useRef<L.LayerGroup | null>(null);
   const roadGraphLayerRef = useRef<L.LayerGroup | null>(null);
@@ -114,6 +118,7 @@ export function AssamMap({
   const districtBoundsRef = useRef<Map<string, L.LatLngBounds>>(new Map());
 
   const [searchQuery, setSearchQuery] = useState('');
+  const [mapZoom, setMapZoom] = useState<number>(ASSAM_ZOOM);
   const [remoteResults, setRemoteResults] = useState<PlaceEntry[]>([]);
   const [showDropdown, setShowDropdown] = useState(false);
   const [locating, setLocating] = useState(false);
@@ -165,7 +170,17 @@ export function AssamMap({
       crossOrigin: true
     }).addTo(map);
 
+    // Dedicated panes so rivers always sit ABOVE district fills and BELOW pins
+    const districtsPane = map.createPane('districtsPane');
+    districtsPane.style.zIndex = '350';
+    const riversPane = map.createPane('riversPane');
+    riversPane.style.zIndex = '420';
+    const riverLabelsPane = map.createPane('riverLabelsPane');
+    riverLabelsPane.style.zIndex = '430';
+    riverLabelsPane.style.pointerEvents = 'none';
+
     roadGraphLayerRef.current = L.layerGroup().addTo(map);
+    riverLabelsLayerRef.current = L.layerGroup().addTo(map);
     pinsLayerRef.current = L.layerGroup().addTo(map);
     routeLayerRef.current = L.layerGroup().addTo(map);
     userLocLayerRef.current = L.layerGroup().addTo(map);
@@ -173,6 +188,7 @@ export function AssamMap({
     map.on('moveend', () => {
       const c = map.getCenter();
       onCenterChange(c.lat, c.lng);
+      setMapZoom(map.getZoom());
     });
 
     map.on('contextmenu', (e: L.LeafletMouseEvent) => {
@@ -212,6 +228,7 @@ export function AssamMap({
 
     const boundsMap = new Map<string, L.LatLngBounds>();
     const layer = L.geoJSON(geoJsonData, {
+      pane: 'districtsPane',
       style: (feature) => {
         const raw = String(feature?.properties?.name ?? feature?.properties?.district ?? '');
         const norm = normalizeDistrictName(raw);
@@ -252,6 +269,113 @@ export function AssamMap({
     // Keep district borders beneath pins and route polylines
     layer.bringToBack();
   }, [geoJsonData, selectedDistrict]);
+
+    // Render Assam rivers in blue ABOVE district fill and BELOW pins
+  useEffect(() => {
+    const map = mapRef.current;
+    if (!map || !riversGeoJson) return;
+
+    if (riversLayerRef.current) {
+      map.removeLayer(riversLayerRef.current);
+      riversLayerRef.current = null;
+    }
+
+    const strokeWeight = (tier: string, zoom: number) => {
+      if (tier === 'major') {
+        if (zoom >= 13) return 7.5;
+        if (zoom >= 11) return 6.2;
+        if (zoom >= 9) return 5.0;
+        return 3.8;
+      }
+      if (tier === 'tributary') {
+        if (zoom >= 13) return 4.8;
+        if (zoom >= 11) return 4.0;
+        if (zoom >= 9) return 3.0;
+        return 2.2;
+      }
+      if (zoom >= 13) return 2.8;
+      if (zoom >= 11) return 2.2;
+      if (zoom >= 9) return 1.6;
+      return 1.1;
+    };
+
+    const layer = L.geoJSON(riversGeoJson, {
+      pane: 'riversPane',
+      style: (feature) => {
+        const tier = String(feature?.properties?.tier ?? 'minor');
+        return {
+          color: tier === 'major' ? '#0B63CE' : tier === 'tributary' ? '#1976D2' : '#42A5F5',
+          weight: strokeWeight(tier, mapZoom),
+          opacity: tier === 'major' ? 0.94 : tier === 'tributary' ? 0.88 : 0.72,
+          lineCap: 'round',
+          lineJoin: 'round',
+          fill: false
+        };
+      },
+      onEachFeature: (feature, fLayer) => {
+        const rName = String(feature?.properties?.name ?? '').trim();
+        if (rName) {
+          fLayer.bindTooltip(rName, { sticky: true, direction: 'top', opacity: 0.95 });
+        }
+      }
+    }).addTo(map);
+
+    riversLayerRef.current = layer;
+  }, [riversGeoJson, mapZoom]);
+
+  // Show river names cleanly as you zoom in (longest segment per unique river name)
+  useEffect(() => {
+    const group = riverLabelsLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (!riversGeoJson) return;
+
+    const PRIORITY_NAMES = new Set(['brahmaputra', 'barak', 'subansiri', 'manas', 'burhi dihing', 'dikhow']);
+
+    // Deduplicate to the longest LineString per river name so labels never pile up
+    const bestByName = new Map<string, { name: string; tier: string; coords: [number, number][]; len: number }>();
+    for (const feature of riversGeoJson.features) {
+      if (feature.geometry.type !== 'LineString') continue;
+      const name = String(feature.properties?.name ?? '').trim();
+      if (!name) continue;
+      const tier = String(feature.properties?.tier ?? 'minor');
+      const coords = feature.geometry.coordinates as [number, number][];
+      if (coords.length < 2) continue;
+
+      const low = name.toLowerCase();
+      if (tier === 'major' && mapZoom < 7) continue;
+      if (PRIORITY_NAMES.has(low) && tier === 'tributary' && mapZoom < 8) continue;
+      if (!PRIORITY_NAMES.has(low) && tier === 'tributary' && mapZoom < 9) continue;
+      if (tier === 'minor' && mapZoom < 11) continue;
+
+      const prev = bestByName.get(low);
+      if (!prev || coords.length > prev.len) {
+        bestByName.set(low, { name, tier, coords, len: coords.length });
+      }
+    }
+
+    for (const item of bestByName.values()) {
+      const midIdx = Math.floor(item.coords.length * 0.5);
+      const [lng, lat] = item.coords[midIdx];
+      const cls =
+        item.tier === 'major'
+          ? 'river-label river-label-major'
+          : item.tier === 'tributary'
+            ? 'river-label river-label-tributary'
+            : 'river-label river-label-minor';
+
+      L.marker([lat, lng], {
+        pane: 'riverLabelsPane',
+        interactive: false,
+        icon: L.divIcon({
+          className: 'river-label-wrap',
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          html: `<span class="${cls}">${escapeHtml(item.name)}</span>`
+        })
+      }).addTo(group);
+    }
+  }, [riversGeoJson, mapZoom]);
 
   // Reset full Assam view when clicking prominent "Assam Map" button
   useEffect(() => {

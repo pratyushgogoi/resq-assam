@@ -10,6 +10,7 @@ export default defineConfig({
       includeAssets: [
         'favicon.svg',
         'data/assam-districts.geojson',
+        'data/assam-rivers.geojson',
         'data/dibrugarh-roads.json',
         'media/skylight-fish-swarm.webp'
       ],
@@ -31,6 +32,10 @@ export default defineConfig({
         ]
       },
       workbox: {
+        // Ensure deployed updates take over immediately instead of serving stale cached shells
+        skipWaiting: true,
+        clientsClaim: true,
+        cleanupOutdatedCaches: true,
         // Cache app shell + pilot district GeoJSON + Dibrugarh road graph.
         // Explicitly do NOT bulk-cache public OSM tiles to respect OSM Tile Usage Policy.
         globPatterns: ['**/*.{js,css,html,svg,png,json,geojson}'],

@@ -134,6 +134,7 @@ export function App() {
   const [stations, setStations] = useState<RiverStation[]>(DEMO_RIVER_STATIONS);
   const [liveWaterEnriched, setLiveWaterEnriched] = useState(false);
   const [districtsGeoJson, setDistrictsGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
+  const [riversGeoJson, setRiversGeoJson] = useState<GeoJSON.FeatureCollection | null>(null);
   const [roadGraph, setRoadGraph] = useState<RoadGraph | null>(null);
   const [showRoadGraph, setShowRoadGraph] = useState(false);
 
@@ -262,6 +263,22 @@ export function App() {
       .catch(async () => {
         const cached = await readCachedData<GeoJSON.FeatureCollection>('assam_districts_geojson');
         if (cached) setDistrictsGeoJson(cached);
+      });
+  }, []);
+
+  // Load Assam rivers GeoJSON once (real Overpass waterway=river extract, cached in IndexedDB for offline)
+  useEffect(() => {
+    fetch('/data/assam-rivers.geojson')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (data && data.type === 'FeatureCollection') {
+          setRiversGeoJson(data as GeoJSON.FeatureCollection);
+          void cacheData('assam_rivers_geojson', data);
+        }
+      })
+      .catch(async () => {
+        const cached = await readCachedData<GeoJSON.FeatureCollection>('assam_rivers_geojson');
+        if (cached) setRiversGeoJson(cached);
       });
   }, []);
 
@@ -853,6 +870,7 @@ export function App() {
         lang={lang}
         reports={reports}
         geoJsonData={districtsGeoJson}
+        riversGeoJson={riversGeoJson}
         selectedDistrict={selectedDistrict}
         onSelectDistrict={setSelectedDistrict}
         activeRoute={activeRoute}

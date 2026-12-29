@@ -343,11 +343,6 @@ textarea:focus-visible {
   z-index: 1;
 }
 
-/* Subtle high-contrast treatment on OSM tiles so Cyan/White/Black UI pops cleanly */
-.leaflet-tile-pane {
-  filter: grayscale(100%) contrast(1.12) brightness(0.86);
-}
-
 .leaflet-control-zoom {
   border: 2px solid var(--cyan) !important;
   border-radius: var(--radius-sm) !important;
@@ -549,6 +544,46 @@ textarea:focus-visible {
   font-size: 0.8rem;
   font-weight: 700;
   max-width: calc(100% - 140px);
+}
+
+/* ---------- Zoom-aware River Name Labels ---------- */
+.river-label-wrap {
+  background: transparent;
+  border: none;
+  pointer-events: none;
+}
+
+.river-label {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  font-family: var(--font-body);
+  font-style: italic;
+  font-weight: 800;
+  color: #0b4ea2;
+  letter-spacing: 0.03em;
+  text-shadow:
+    -1.5px -1.5px 0 #ffffff,
+    1.5px -1.5px 0 #ffffff,
+    -1.5px 1.5px 0 #ffffff,
+    1.5px 1.5px 0 #ffffff,
+    0 0 6px #ffffff;
+  pointer-events: none;
+}
+
+.river-label-major {
+  font-size: 13px;
+  text-transform: uppercase;
+  letter-spacing: 0.08em;
+}
+
+.river-label-tributary {
+  font-size: 11px;
+}
+
+.river-label-minor {
+  font-size: 10px;
+  font-weight: 700;
 }
 
 /* ---------- Custom Accessible Map Pins ---------- */
