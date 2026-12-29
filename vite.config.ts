@@ -10,6 +10,7 @@ export default defineConfig({
       includeAssets: [
         'favicon.svg',
         'data/assam-districts.geojson',
+        'data/assam-boundary.geojson',
         'data/assam-rivers.geojson',
         'data/dibrugarh-roads.json',
         'media/skylight-fish-swarm.webp'

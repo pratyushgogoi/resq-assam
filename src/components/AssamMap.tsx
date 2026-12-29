@@ -30,6 +30,7 @@ interface AssamMapProps {
   lang: Language;
   reports: FloodReport[];
   geoJsonData: GeoJSON.FeatureCollection | null;
+  boundaryGeoJson?: GeoJSON.FeatureCollection | null;
   riversGeoJson?: GeoJSON.FeatureCollection | null;
   selectedDistrict: string | null;
   onSelectDistrict: (district: string | null) => void;
@@ -51,6 +52,19 @@ interface AssamMapProps {
 
 const ASSAM_CENTER: [number, number] = [26.2006, 92.9376];
 const ASSAM_ZOOM = 7;
+
+// Neighbouring states and countries around Assam (strictly outside IN-AS border)
+const ASSAM_NEIGHBORS: { name: string; lat: number; lng: number; kind: 'state' | 'country' }[] = [
+  { name: 'Arunachal Pradesh', lat: 27.95, lng: 93.85, kind: 'state' },
+  { name: 'Nagaland', lat: 26.15, lng: 94.82, kind: 'state' },
+  { name: 'Manipur', lat: 24.78, lng: 93.92, kind: 'state' },
+  { name: 'Mizoram', lat: 23.62, lng: 92.84, kind: 'state' },
+  { name: 'Tripura', lat: 23.82, lng: 91.74, kind: 'state' },
+  { name: 'Meghalaya', lat: 25.56, lng: 91.32, kind: 'state' },
+  { name: 'West Bengal', lat: 26.62, lng: 89.18, kind: 'state' },
+  { name: 'Bhutan', lat: 27.36, lng: 90.62, kind: 'country' },
+  { name: 'Bangladesh', lat: 24.72, lng: 90.45, kind: 'country' }
+];
 
 function escapeHtml(str: string): string {
   return str
@@ -95,6 +109,7 @@ export function AssamMap({
   lang,
   reports,
   geoJsonData,
+  boundaryGeoJson = null,
   riversGeoJson = null,
   selectedDistrict,
   onSelectDistrict,
@@ -116,6 +131,9 @@ export function AssamMap({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const mapRef = useRef<L.Map | null>(null);
   const districtsLayerRef = useRef<L.GeoJSON | null>(null);
+  const outsideMaskLayerRef = useRef<L.GeoJSON | null>(null);
+  const assamBorderLayerRef = useRef<L.LayerGroup | null>(null);
+  const neighborLabelsLayerRef = useRef<L.LayerGroup | null>(null);
   const riversLayerRef = useRef<L.GeoJSON | null>(null);
   const riverLabelsLayerRef = useRef<L.LayerGroup | null>(null);
   const pinsLayerRef = useRef<L.LayerGroup | null>(null);
@@ -179,15 +197,26 @@ export function AssamMap({
       crossOrigin: true
     }).addTo(map);
 
-    // Dedicated panes so rivers always sit ABOVE district fills and BELOW pins
+    // Dedicated panes: district fill -> outside shade -> rivers -> Assam purple border -> labels -> pins -> popups
     const districtsPane = map.createPane('districtsPane');
     districtsPane.style.zIndex = '350';
+    const outsideShadePane = map.createPane('outsideShadePane');
+    outsideShadePane.style.zIndex = '370';
+    outsideShadePane.style.pointerEvents = 'none';
     const riversPane = map.createPane('riversPane');
-    riversPane.style.zIndex = '420';
+    riversPane.style.zIndex = '410';
+    const assamBorderPane = map.createPane('assamBorderPane');
+    assamBorderPane.style.zIndex = '425';
+    assamBorderPane.style.pointerEvents = 'none';
     const riverLabelsPane = map.createPane('riverLabelsPane');
     riverLabelsPane.style.zIndex = '430';
     riverLabelsPane.style.pointerEvents = 'none';
+    const neighborLabelsPane = map.createPane('neighborLabelsPane');
+    neighborLabelsPane.style.zIndex = '440';
+    neighborLabelsPane.style.pointerEvents = 'none';
 
+    assamBorderLayerRef.current = L.layerGroup().addTo(map);
+    neighborLabelsLayerRef.current = L.layerGroup().addTo(map);
     roadGraphLayerRef.current = L.layerGroup().addTo(map);
     riverLabelsLayerRef.current = L.layerGroup().addTo(map);
     pinsLayerRef.current = L.layerGroup().addTo(map);
@@ -281,7 +310,111 @@ export function AssamMap({
     layer.bringToBack();
   }, [geoJsonData, selectedDistrict]);
 
-    // Render Assam rivers in blue ABOVE district fill and BELOW pins
+    // Render light shade outside Assam + thick purple (#7C3AED) state border with thin white edge
+  useEffect(() => {
+    const map = mapRef.current;
+    const borderGroup = assamBorderLayerRef.current;
+    if (!map || !borderGroup || !boundaryGeoJson) return;
+
+    if (outsideMaskLayerRef.current) {
+      map.removeLayer(outsideMaskLayerRef.current);
+      outsideMaskLayerRef.current = null;
+    }
+    borderGroup.clearLayers();
+
+    const feat = boundaryGeoJson.features[0];
+    if (!feat || !feat.geometry) return;
+
+    // Build inverse world polygon mask using Assam's real OSM outer rings as holes
+    const holes: number[][][] = [];
+    if (feat.geometry.type === 'Polygon') {
+      const coords = feat.geometry.coordinates as number[][][];
+      if (coords[0]) holes.push(coords[0]);
+    } else if (feat.geometry.type === 'MultiPolygon') {
+      const polys = feat.geometry.coordinates as number[][][][];
+      for (const poly of polys) {
+        if (poly[0]) holes.push(poly[0]);
+      }
+    }
+
+    if (holes.length > 0) {
+      const worldOuter = [
+        [-180, -85],
+        [180, -85],
+        [180, 85],
+        [-180, 85],
+        [-180, -85]
+      ];
+      const maskGeoJson: GeoJSON.Feature = {
+        type: 'Feature',
+        properties: {},
+        geometry: {
+          type: 'Polygon',
+          coordinates: [worldOuter, ...holes]
+        }
+      };
+      outsideMaskLayerRef.current = L.geoJSON(maskGeoJson, {
+        pane: 'outsideShadePane',
+        interactive: false,
+        style: {
+          stroke: false,
+          fillColor: '#000000',
+          fillOpacity: 0.24,
+          fillRule: 'evenodd'
+        }
+      }).addTo(map);
+    }
+
+    // Thin white outer edge under thick purple state border (#7C3AED), visible at ALL zoom levels
+    L.geoJSON(boundaryGeoJson, {
+      pane: 'assamBorderPane',
+      interactive: false,
+      style: {
+        color: '#FFFFFF',
+        weight: mapZoom >= 11 ? 8.5 : 7.0,
+        opacity: 0.96,
+        fill: false,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }
+    }).addTo(borderGroup);
+
+    L.geoJSON(boundaryGeoJson, {
+      pane: 'assamBorderPane',
+      interactive: false,
+      style: {
+        color: '#7C3AED',
+        weight: mapZoom >= 11 ? 5.2 : 4.2,
+        opacity: 1,
+        fill: false,
+        lineCap: 'round',
+        lineJoin: 'round'
+      }
+    }).addTo(borderGroup);
+  }, [boundaryGeoJson, mapZoom]);
+
+  // Neighbouring states & countries labels (visible at regional zoom <= 10)
+  useEffect(() => {
+    const group = neighborLabelsLayerRef.current;
+    if (!group) return;
+    group.clearLayers();
+    if (mapZoom > 10) return;
+
+    for (const nb of ASSAM_NEIGHBORS) {
+      L.marker([nb.lat, nb.lng], {
+        pane: 'neighborLabelsPane',
+        interactive: false,
+        icon: L.divIcon({
+          className: 'neighbor-label-wrap',
+          iconSize: [0, 0],
+          iconAnchor: [0, 0],
+          html: `<span class="neighbor-label ${nb.kind === 'country' ? 'neighbor-label-country' : ''}">${escapeHtml(nb.name)}</span>`
+        })
+      }).addTo(group);
+    }
+  }, [mapZoom]);
+
+  // Render Assam rivers in blue ABOVE district fill and BELOW pins
   useEffect(() => {
     const map = mapRef.current;
     if (!map || !riversGeoJson) return;
@@ -860,6 +993,11 @@ export function AssamMap({
         <div className="map-wl-legend-item status-safe">
           <CheckCircle2 size={13} aria-hidden="true" />
           <span>{t(lang, 'safe')}</span>
+        </div>
+        <div className="map-legend-divider" />
+        <div className="map-wl-legend-item" style={{ color: '#FFFFFF' }}>
+          <span className="legend-assam-border-swatch" aria-hidden="true" />
+          <span>Assam border</span>
         </div>
       </div>
 

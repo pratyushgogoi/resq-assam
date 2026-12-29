@@ -586,6 +586,52 @@ textarea:focus-visible {
   font-weight: 700;
 }
 
+/* ---------- Neighbouring States & Countries Labels ---------- */
+.neighbor-label-wrap {
+  background: transparent;
+  border: none;
+  pointer-events: none;
+}
+
+.neighbor-label {
+  display: inline-block;
+  transform: translate(-50%, -50%);
+  white-space: nowrap;
+  font-family: var(--font-display);
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: #ffffff;
+  background: rgba(0, 0, 0, 0.52);
+  border: 1px solid rgba(255, 255, 255, 0.25);
+  border-radius: 4px;
+  padding: 2px 6px;
+  pointer-events: none;
+}
+
+.neighbor-label-country {
+  font-size: 12px;
+  letter-spacing: 0.1em;
+  border-color: rgba(124, 58, 237, 0.65);
+}
+
+.map-legend-divider {
+  height: 1px;
+  background: rgba(255, 255, 255, 0.22);
+  margin: 2px 0;
+}
+
+.legend-assam-border-swatch {
+  display: inline-block;
+  width: 18px;
+  height: 6px;
+  border-radius: 999px;
+  background: #7c3aed;
+  border: 1.5px solid #ffffff;
+  flex-shrink: 0;
+}
+
 /* ---------- Custom Accessible Map Pins ---------- */
 .resq-pin-wrap {
   background: transparent;
